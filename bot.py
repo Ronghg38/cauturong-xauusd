@@ -1,1 +1,520 @@
+import os
+import time
+import sqlite3
+import threading
+from datetime import datetime, timezone, timedelta
 
+import numpy as np
+import pandas as pd
+import requests
+import yfinance as yf
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+# ==================== CẤU HÌNH BIẾN MÔI TRƯỜNG ====================
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
+GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
+GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0.0"))
+SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "60"))
+
+# Giờ gửi thống kê thắng/thua cuối ngày (mặc định 22:30 giờ VN)
+DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "22"))
+DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "30"))
+
+# Tham số theo cấu hình LongX AI Signal
+EMA_TREND_LEN = 200
+EMA_WAVE_LEN = 34
+ATR_LEN = 14
+SWING_LEN = 10
+SL_ATR_MULT = 1.8
+TP1_ATR_MULT = 1.2
+TP2_ATR_MULT = 2.4
+TP3_ATR_MULT = 3.6
+
+DB_PATH = "signal_bot.db"
+VN_TZ = timezone(timedelta(hours=7))
+db_lock = threading.Lock()
+
+
+# ==================== DATABASE ====================
+def init_db():
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS active_trade (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                order_no INTEGER DEFAULT 1,
+                trade_date TEXT,
+                status TEXT,
+                side TEXT,
+                entry REAL,
+                sl REAL,
+                initial_sl REAL,
+                tp1 REAL,
+                tp2 REAL,
+                tp3 REAL,
+                tp1_hit INTEGER DEFAULT 0,
+                tp2_hit INTEGER DEFAULT 0,
+                tp3_hit INTEGER DEFAULT 0,
+                be_moved INTEGER DEFAULT 0,
+                bar_time TEXT,
+                opened_at TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS trade_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                order_no INTEGER DEFAULT 1,
+                trade_date TEXT,
+                side TEXT,
+                entry REAL,
+                exit_price REAL,
+                outcome TEXT,
+                points REAL,
+                tp1_hit INTEGER DEFAULT 0,
+                tp2_hit INTEGER DEFAULT 0,
+                tp3_hit INTEGER DEFAULT 0,
+                closed_at TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS meta_state (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        conn.commit()
+        conn.close()
+
+
+def get_meta(key: str, default: str = "") -> str:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT value FROM meta_state WHERE key = ?", (key,))
+        row = cur.fetchone()
+        conn.close()
+        return row[0] if row else default
+
+
+def set_meta(key: str, value: str):
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute(
+            "INSERT INTO meta_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        conn.commit()
+        conn.close()
+
+
+def get_next_order_no(trade_date: str) -> int:
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("SELECT MAX(order_no) FROM trade_history WHERE trade_date = ?", (trade_date,))
+        row = cur.fetchone()
+        max_hist = int(row[0] or 0) if row else 0
+
+        cur.execute("SELECT order_no, trade_date, status FROM active_trade WHERE id = 1")
+        act = cur.fetchone()
+        max_act = int(act[0] or 0) if (act and act[1] == trade_date and act[2] == "OPEN") else 0
+
+        conn.close()
+        return max(max_hist, max_act) + 1
+
+
+def get_active_trade():
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM active_trade WHERE id = 1")
+        row = cur.fetchone()
+        conn.close()
+        return dict(row) if row and row["status"] == "OPEN" else None
+
+
+def save_new_trade(order_no: int, trade_date: str, side: str, entry: float, sl: float, tp1: float, tp2: float, tp3: float, bar_time: str):
+    now_str = datetime.now(VN_TZ).strftime("%H:%M %d/%m/%Y")
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO active_trade (
+                id, order_no, trade_date, status, side, entry, sl, initial_sl, tp1, tp2, tp3,
+                tp1_hit, tp2_hit, tp3_hit, be_moved, bar_time, opened_at
+            ) VALUES (1, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                order_no=excluded.order_no,
+                trade_date=excluded.trade_date,
+                status='OPEN',
+                side=excluded.side,
+                entry=excluded.entry,
+                sl=excluded.sl,
+                initial_sl=excluded.initial_sl,
+                tp1=excluded.tp1,
+                tp2=excluded.tp2,
+                tp3=excluded.tp3,
+                tp1_hit=0,
+                tp2_hit=0,
+                tp3_hit=0,
+                be_moved=0,
+                bar_time=excluded.bar_time,
+                opened_at=excluded.opened_at
+        """, (order_no, trade_date, side, entry, sl, sl, tp1, tp2, tp3, bar_time, now_str))
+        conn.commit()
+        conn.close()
+
+
+def update_trade_fields(**kwargs):
+    if not kwargs:
+        return
+    cols = ", ".join(f"{k} = ?" for k in kwargs)
+    vals = list(kwargs.values())
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute(f"UPDATE active_trade SET {cols} WHERE id = 1", vals)
+        conn.commit()
+        conn.close()
+
+
+def record_closed_trade(trade: dict, exit_price: float, outcome: str, tp3_hit_override: int = None):
+    now_vn = datetime.now(VN_TZ)
+    trade_date = trade.get("trade_date") or now_vn.strftime("%Y-%m-%d")
+    closed_at = now_vn.strftime("%H:%M")
+    order_no = int(trade.get("order_no") or 1)
+
+    entry = float(trade["entry"])
+    side = trade["side"]
+    tp1_hit = int(trade["tp1_hit"] or 0)
+    tp2_hit = int(trade["tp2_hit"] or 0)
+    tp3_hit = int(tp3_hit_override) if tp3_hit_override is not None else int(trade["tp3_hit"] or 0)
+
+    raw_points = (exit_price - entry) if side == "BUY" else (entry - exit_price)
+    points = 0.0 if outcome == "BE" else round(raw_points, 3)
+
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT INTO trade_history (
+                order_no, trade_date, side, entry, exit_price, outcome,
+                points, tp1_hit, tp2_hit, tp3_hit, closed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            order_no, trade_date, side, entry, float(exit_price), outcome,
+            points, tp1_hit, tp2_hit, tp3_hit, closed_at
+        ))
+        conn.commit()
+        conn.close()
+
+
+def format_price(val: float) -> str:
+    return f"{val:,.3f}"
+
+
+def build_daily_summary(target_date: str = None) -> str:
+    now_vn = datetime.now(VN_TZ)
+    date_str = target_date or now_vn.strftime("%Y-%m-%d")
+    display_date = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+
+    with db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM trade_history WHERE trade_date = ? ORDER BY order_no ASC, id ASC", (date_str,))
+        rows = [dict(r) for r in cur.fetchall()]
+        conn.close()
+
+    active = get_active_trade()
+
+    if not rows:
+        active_line = (
+            f"\n• Lệnh đang mở: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
+            if active else "\n• Lệnh đang mở: Không có"
+        )
+        return (
+            f"📒 <b>THỐNG KÊ CUỐI NGÀY — {display_date}</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"Hôm nay chưa có lệnh nào đóng kết quả.{active_line}"
+        )
+
+    win_count = sum(1 for r in rows if r["outcome"] == "WIN")
+    loss_count = sum(1 for r in rows if r["outcome"] == "LOSS")
+    be_count = sum(1 for r in rows if r["outcome"] == "BE")
+    total_closed = len(rows)
+    win_rate = (win_count / total_closed * 100) if total_closed > 0 else 0.0
+    total_points = sum(float(r["points"] or 0.0) for r in rows)
+    sign = "+" if total_points > 0 else ""
+
+    detail_lines = []
+    for idx, r in enumerate(rows, start=1):
+        no = int(r.get("order_no") or idx)
+        badge = "🟢 THẮNG" if r["outcome"] == "WIN" else ("🔴 THUA" if r["outcome"] == "LOSS" else "⚪ HÒA BE")
+        pt = float(r["points"] or 0.0)
+        pt_str = f"{'+' if pt > 0 else ''}{pt:.3f}"
+        tp_marks = []
+        if r["tp1_hit"]:
+            tp_marks.append("TP1")
+        if r["tp2_hit"]:
+            tp_marks.append("TP2")
+        if r["tp3_hit"]:
+            tp_marks.append("TP3")
+        tp_txt = f" [{', '.join(tp_marks)}]" if tp_marks else ""
+        detail_lines.append(f"<b>Lệnh #{no}</b> | <b>{r['side']}</b> ({r['closed_at']}) — {badge}{tp_txt}: <code>{pt_str}</code> giá")
+
+    active_txt = (
+        f"\n• Đang chạy dở: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
+        if active else ""
+    )
+
+    return (
+        f"📒 <b>BẢNG THỐNG KÊ THẮNG / THUA CUỐI NGÀY</b>\n"
+        f"📅 Ngày: <b>{display_date}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• Tổng lệnh đã chốt: <b>{total_closed}</b>\n"
+        f"• Thắng (WIN): <b>{win_count}</b> | Thua (LOSS): <b>{loss_count}</b> | Hòa (BE): <b>{be_count}</b>\n"
+        f"• Tỷ lệ thắng: <b>{win_rate:.1f}%</b>\n"
+        f"• Tổng biên độ giá: <code>{sign}{total_points:.3f}</code>{active_txt}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<b>Chi tiết theo thứ tự lệnh:</b>\n" + "\n".join(detail_lines)
+    )
+
+
+# ==================== TELEGRAM HELPER ====================
+def send_telegram(text: str, chat_id: str = None) -> bool:
+    target_chat = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target_chat:
+        print("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID")
+        return False
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": target_chat,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    try:
+        r = requests.post(url, json=payload, timeout=12)
+        return r.ok
+    except Exception as e:
+        print("Lỗi gửi Telegram:", e)
+        return False
+
+
+# ==================== LẤY DỮ LIỆU & TÍNH CHỈ BÁO ====================
+def fetch_xau_5m() -> pd.DataFrame:
+    df = yf.download(
+        GOLD_SYMBOL,
+        period="5d",
+        interval="5m",
+        progress=False,
+        auto_adjust=False,
+    )
+    if df is None or df.empty:
+        return pd.DataFrame()
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = [c[0] for c in df.columns]
+
+    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    for col in ["Open", "High", "Low", "Close"]:
+        df[col] = df[col].astype(float) + GOLD_OFFSET
+
+    df["ema200"] = df["Close"].ewm(span=EMA_TREND_LEN, adjust=False).mean()
+    df["wave_mid"] = df["Close"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
+    df["wave_high"] = df["High"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
+    df["wave_low"] = df["Low"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
+
+    prev_close = df["Close"].shift(1)
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - prev_close).abs(),
+            (df["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1 / ATR_LEN, adjust=False).mean()
+
+    df["swing_high"] = df["High"].rolling(SWING_LEN).max().shift(1)
+    df["swing_low"] = df["Low"].rolling(SWING_LEN).min().shift(1)
+    return df
+
+
+# ==================== LOGIC QUÉT LỆNH & THEO DÕI TP/SL ====================
+def process_market_cycle():
+    df = fetch_xau_5m()
+    if len(df) < 210:
+        return "Chưa đủ dữ liệu nến 5m."
+
+    prev_bar = df.iloc[-3]
+    closed_bar = df.iloc[-2]
+    live_bar = df.iloc[-1]
+
+    bar_time = str(closed_bar.name)
+    current_price = float(live_bar["Close"])
+    bar_high = float(closed_bar["High"])
+    bar_low = float(closed_bar["Low"])
+    bar_close = float(closed_bar["Close"])
+    atr = float(closed_bar["atr"])
+
+    trade = get_active_trade()
+    if trade:
+        order_no = int(trade.get("order_no") or 1)
+        side = trade["side"]
+        entry = float(trade["entry"])
+        sl = float(trade["sl"])
+        tp1 = float(trade["tp1"])
+        tp2 = float(trade["tp2"])
+        tp3 = float(trade["tp3"])
+        high_check = max(bar_high, current_price)
+        low_check = min(bar_low, current_price)
+
+        if side == "BUY":
+            if low_check <= sl:
+                is_be = bool(trade["be_moved"])
+                outcome = "BE" if is_be else "LOSS"
+                be_note = " (Đóng hòa vốn BE)" if is_be else ""
+                record_closed_trade(trade, sl, outcome)
+                update_trade_fields(status="CLOSED")
+                send_telegram(
+                    f"🛑 <b>LỆNH #{order_no} — CHẠM STOP LOSS (BUY XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• Mức SL: <code>{format_price(sl)}</code>{be_note}\n"
+                    f"• Giá hiện tại: <code>{format_price(current_price)}</code>"
+                )
+                return f"Lệnh #{order_no} BUY đã chạm SL."
+
+            if not trade["tp1_hit"] and high_check >= tp1:
+                update_trade_fields(tp1_hit=1)
+                send_telegram(
+                    f"✅ <b>LỆNH #{order_no} — CHẠM TP1 (BUY XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• TP1: <code>{format_price(tp1)}</code>\n"
+                    f"• Mục tiêu tiếp: TP2 <code>{format_price(tp2)}</code> | TP3 <code>{format_price(tp3)}</code>"
+                )
+
+            if not trade["tp2_hit"] and high_check >= tp2:
+                update_trade_fields(tp2_hit=1, sl=entry, be_moved=1)
+                send_telegram(
+                    f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE (BUY XAUUSD 5m)</b>\n"
+                    f"• TP2 đạt: <code>{format_price(tp2)}</code>\n"
+                    f"• SL mới (BE): <code>{format_price(entry)}</code>\n"
+                    f"• Gồng tiếp TP3: <code>{format_price(tp3)}</code>"
+                )
+
+            if not trade["tp3_hit"] and high_check >= tp3:
+                record_closed_trade(trade, tp3, "WIN", tp3_hit_override=1)
+                update_trade_fields(tp3_hit=1, status="CLOSED")
+                send_telegram(
+                    f"🏆 <b>LỆNH #{order_no} — CHẠM FULL TP3 (BUY XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• TP3 đạt: <code>{format_price(tp3)}</code>\n"
+                    f"• Đã chốt Lệnh #{order_no}, chuyển sang canh lệnh tiếp theo."
+                )
+                return f"Lệnh #{order_no} BUY hoàn thành TP3."
+
+        elif side == "SELL":
+            if high_check >= sl:
+                is_be = bool(trade["be_moved"])
+                outcome = "BE" if is_be else "LOSS"
+                be_note = " (Đóng hòa vốn BE)" if is_be else ""
+                record_closed_trade(trade, sl, outcome)
+                update_trade_fields(status="CLOSED")
+                send_telegram(
+                    f"🛑 <b>LỆNH #{order_no} — CHẠM STOP LOSS (SELL XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• Mức SL: <code>{format_price(sl)}</code>{be_note}\n"
+                    f"• Giá hiện tại: <code>{format_price(current_price)}</code>"
+                )
+                return f"Lệnh #{order_no} SELL đã chạm SL."
+
+            if not trade["tp1_hit"] and low_check <= tp1:
+                update_trade_fields(tp1_hit=1)
+                send_telegram(
+                    f"✅ <b>LỆNH #{order_no} — CHẠM TP1 (SELL XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• TP1: <code>{format_price(tp1)}</code>\n"
+                    f"• Mục tiêu tiếp: TP2 <code>{format_price(tp2)}</code> | TP3 <code>{format_price(tp3)}</code>"
+                )
+
+            if not trade["tp2_hit"] and low_check <= tp2:
+                update_trade_fields(tp2_hit=1, sl=entry, be_moved=1)
+                send_telegram(
+                    f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE (SELL XAUUSD 5m)</b>\n"
+                    f"• TP2 đạt: <code>{format_price(tp2)}</code>\n"
+                    f"• SL mới (BE): <code>{format_price(entry)}</code>\n"
+                    f"• Gồng tiếp TP3: <code>{format_price(tp3)}</code>"
+                )
+
+            if not trade["tp3_hit"] and low_check <= tp3:
+                record_closed_trade(trade, tp3, "WIN", tp3_hit_override=1)
+                update_trade_fields(tp3_hit=1, status="CLOSED")
+                send_telegram(
+                    f"🏆 <b>LỆNH #{order_no} — CHẠM FULL TP3 (SELL XAUUSD 5m)</b>\n"
+                    f"• Entry: <code>{format_price(entry)}</code>\n"
+                    f"• TP3 đạt: <code>{format_price(tp3)}</code>\n"
+                    f"• Đã chốt Lệnh #{order_no}, chuyển sang canh lệnh tiếp theo."
+                )
+                return f"Lệnh #{order_no} SELL hoàn thành TP3."
+
+    last_scanned_bar = get_meta("last_scanned_bar")
+    if bar_time == last_scanned_bar:
+        return f"Đang theo dõi giá {format_price(current_price)}"
+    set_meta("last_scanned_bar", bar_time)
+
+    buy_signal = (
+        bar_close > float(closed_bar["ema200"])
+        and float(prev_bar["Close"]) <= float(prev_bar["wave_high"])
+        and bar_close > float(closed_bar["wave_high"])
+    )
+
+    sell_signal = (
+        bar_close < float(closed_bar["ema200"])
+        and float(prev_bar["Close"]) >= float(prev_bar["wave_low"])
+        and bar_close < float(closed_bar["wave_low"])
+    )
+
+    today_str = datetime.now(VN_TZ).strftime("%Y-%m-%d")
+
+    if buy_signal and not get_active_trade():
+        order_no = get_next_order_no(today_str)
+        entry = round(bar_close, 3)
+        swing_sl = float(closed_bar["swing_low"]) - 0.3 * atr
+        atr_sl = entry - SL_ATR_MULT * atr
+        sl = round(min(swing_sl, atr_sl), 3)
+        tp1 = round(entry + TP1_ATR_MULT * atr, 3)
+        tp2 = round(entry + TP2_ATR_MULT * atr, 3)
+        tp3 = round(entry + TP3_ATR_MULT * atr, 3)
+
+        save_new_trade(order_no, today_str, "BUY", entry, sl, tp1, tp2, tp3, bar_time)
+        send_telegram(
+            f"🟢 <b>LỆNH #{order_no} — BUY XAUUSD (5m)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
+            f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
+            f"• <b>TP1:</b> <code>{format_price(tp1)}</code>\n"
+            f"• <b>TP2 (BE):</b> <code>{format_price(tp2)}</code>\n"
+            f"• <b>TP3:</b> <code>{format_price(tp3)}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"<i>Bot sẽ tự động báo khi chạm TP1, TP2 (dời SL về Entry), TP3 hoặc SL.</i>"
+        )
+        return f"Đã phát tín hiệu Lệnh #{order_no} BUY."
+
+    if sell_signal and not get_active_trade():
+        order_no = get_next_order_no(today_str)
+        entry = round(bar_close, 3)
+        swing_sl = float(closed_bar["swing_high"]) + 0.3 * atr
+        atr_sl = entry + SL_ATR_MULT * atr
+        sl = round(max(swing_sl, atr_sl), 3)
+        tp1 = round(entry - TP1_ATR_MULT * atr, 3)
+        tp2 = round(entry - TP2_ATR_MULT * atr, 3)
+        tp3 = round(en
