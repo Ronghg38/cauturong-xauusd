@@ -1,5 +1,6 @@
 import os
 import time
+import hashlib
 import sqlite3
 import threading
 from datetime import datetime, timezone, timedelta
@@ -18,6 +19,9 @@ TELEGRAM_BOT_TOKEN = os.getenv(
 ).strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 
+# Bật/tắt thông báo khi cập nhật / khởi động bản mới xong (mặc định bật = "1")
+UPDATE_NOTIFY_ENABLED = os.getenv("UPDATE_NOTIFY_ENABLED", "1").strip() == "1"
+
 # Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
 DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
@@ -27,9 +31,9 @@ GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
 GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0.0"))
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "60"))
 
-# Tham số chiến lược XAUUSD 5m (EMA 200/34, ATR 14, Swing 10)
-EMA_TREND_LEN = 200
-EMA_WAVE_LEN = 34
+# Tham số chiến lược XAUUSD 5m: Đường MA 59 và MA 19 + ATR 14 + Swing 10
+MA_SLOW_LEN = 59
+MA_FAST_LEN = 19
 ATR_LEN = 14
 SWING_LEN = 10
 SL_ATR_MULT = 1.8
@@ -40,6 +44,24 @@ TP3_ATR_MULT = 3.6
 DB_PATH = "signal_bot.db"
 VN_TZ = timezone(timedelta(hours=7))
 db_lock = threading.Lock()
+
+
+def get_code_version() -> str:
+    commit = (
+        os.getenv("RENDER_GIT_COMMIT")
+        or os.getenv("GIT_COMMIT")
+        or ""
+    ).strip()
+    if commit:
+        return commit[:7]
+    try:
+        with open(__file__, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()[:7]
+    except Exception:
+        return "v1.0"
+
+
+CODE_VERSION = get_code_version()
 
 
 # ==================== DATABASE ====================
@@ -324,7 +346,7 @@ def build_summary_report(title_label: str = "21:00", target_date: str = None) ->
     )
 
 
-# ==================== TELEGRAM HELPER & AUTO WEBHOOK ====================
+# ==================== TELEGRAM HELPER, UPDATE NOTICE & AUTO WEBHOOK ====================
 def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool:
     token = (bot_token or TELEGRAM_BOT_TOKEN).strip()
     target_chat = (chat_id or TELEGRAM_CHAT_ID).strip()
@@ -348,6 +370,29 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
         return False
 
 
+def notify_update_completed():
+    if not UPDATE_NOTIFY_ENABLED:
+        return
+    now_str = datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
+    active = get_active_trade()
+    active_line = (
+        f"\n• Lệnh đang giữ: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
+        if active
+        else "\n• Lệnh đang giữ: Không có (đang canh tín hiệu mới)"
+    )
+    msg = (
+        f"🔔 <b>CẬP NHẬT BOT XAUUSD THÀNH CÔNG</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"• Thời gian cập nhật: <b>{now_str}</b>\n"
+        f"• Phiên bản code: <code>{CODE_VERSION}</code>\n"
+        f"• Chiến lược: <b>MA 19 & MA 59 (5m)</b>\n"
+        f"• Thống kê tự động: <b>{DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d}</b> hằng ngày{active_line}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>Bot đã sẵn sàng quét giá & gửi tín hiệu tự động.</i>"
+    )
+    send_telegram(msg)
+
+
 def setup_telegram_webhook():
     render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
     if not TELEGRAM_BOT_TOKEN or not render_url:
@@ -363,7 +408,7 @@ def setup_telegram_webhook():
         return {"ok": False, "error": str(e)}
 
 
-# ==================== LẤY DỮ LIỆU & TÍNH CHỈ BÁO ====================
+# ==================== LẤY DỮ LIỆU & TÍNH MA 59 / MA 19 ====================
 def fetch_xau_5m() -> pd.DataFrame:
     session = requests.Session()
     session.headers.update({
@@ -430,10 +475,8 @@ def fetch_xau_5m() -> pd.DataFrame:
     for col in ["Open", "High", "Low", "Close"]:
         df[col] = df[col].astype(float) + GOLD_OFFSET
 
-    df["ema200"] = df["Close"].ewm(span=EMA_TREND_LEN, adjust=False).mean()
-    df["wave_mid"] = df["Close"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
-    df["wave_high"] = df["High"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
-    df["wave_low"] = df["Low"].ewm(span=EMA_WAVE_LEN, adjust=False).mean()
+    df["ma59"] = df["Close"].rolling(MA_SLOW_LEN).mean()
+    df["ma19"] = df["Close"].rolling(MA_FAST_LEN).mean()
 
     prev_close = df["Close"].shift(1)
     tr = pd.concat(
@@ -454,9 +497,9 @@ def fetch_xau_5m() -> pd.DataFrame:
 # ==================== LOGIC QUÉT LỆNH & THEO DÕI TP/SL ====================
 def process_market_cycle():
     df = fetch_xau_5m()
-    if df is None or df.empty or len(df) < 210:
+    if df is None or df.empty or len(df) < 80:
         count = 0 if df is None else len(df)
-        return f"Tạm thời chưa tải đủ dữ liệu nến 5m ({count}/210 nến)."
+        return f"Tạm thời chưa tải đủ dữ liệu nến 5m ({count}/80 nến)."
 
     prev_bar = df.iloc[-3]
     closed_bar = df.iloc[-2]
@@ -574,15 +617,15 @@ def process_market_cycle():
         set_meta("last_scanned_bar", bar_time)
 
     buy_signal = (
-        bar_close > float(closed_bar["ema200"])
-        and float(prev_bar["Close"]) <= float(prev_bar["wave_high"])
-        and bar_close > float(closed_bar["wave_high"])
+        float(prev_bar["ma19"]) <= float(prev_bar["ma59"])
+        and float(closed_bar["ma19"]) > float(closed_bar["ma59"])
+        and bar_close > float(closed_bar["ma59"])
     )
 
     sell_signal = (
-        bar_close < float(closed_bar["ema200"])
-        and float(prev_bar["Close"]) >= float(prev_bar["wave_low"])
-        and bar_close < float(closed_bar["wave_low"])
+        float(prev_bar["ma19"]) >= float(prev_bar["ma59"])
+        and float(closed_bar["ma19"]) < float(closed_bar["ma59"])
+        and bar_close < float(closed_bar["ma59"])
     )
 
     today_str = datetime.now(VN_TZ).strftime("%Y-%m-%d")
@@ -599,7 +642,7 @@ def process_market_cycle():
 
         save_new_trade(order_no, today_str, "BUY", entry, sl, tp1, tp2, tp3, bar_time)
         send_telegram(
-            f"🟢 <b>LỆNH #{order_no} — BUY XAUUSD (5m)</b>\n"
+            f"🟢 <b>LỆNH #{order_no} — BUY XAUUSD (5m | MA 19 cắt lên MA 59)</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
             f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
@@ -623,7 +666,7 @@ def process_market_cycle():
 
         save_new_trade(order_no, today_str, "SELL", entry, sl, tp1, tp2, tp3, bar_time)
         send_telegram(
-            f"🔴 <b>LỆNH #{order_no} — SELL XAUUSD (5m)</b>\n"
+            f"🔴 <b>LỆNH #{order_no} — SELL XAUUSD (5m | MA 19 cắt xuống MA 59)</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
             f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
@@ -635,19 +678,23 @@ def process_market_cycle():
         )
         return f"Đã phát tín hiệu Lệnh #{order_no} SELL."
 
-    return f"Chưa có tín hiệu mới | Giá 5m hiện tại: <code>{format_price(current_price)}</code>"
+    return (
+        f"Chưa có tín hiệu mới | Giá 5m: <code>{format_price(current_price)}</code> "
+        f"| MA19: <code>{format_price(float(closed_bar['ma19']))}</code> "
+        f"| MA59: <code>{format_price(float(closed_bar['ma59']))}</code>"
+    )
 
 
 # ==================== LUỒNG CHẠY NỀN ====================
 def background_worker():
     time.sleep(3)
     setup_telegram_webhook()
+    notify_update_completed()
     while True:
         try:
             now_vn = datetime.now(VN_TZ)
             today_str = now_vn.strftime("%Y-%m-%d")
 
-            # Thống kê thắng/thua tự động lúc 21:00 giờ VN
             if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
                 if get_meta("last_daily_summary_date") != today_str:
                     set_meta("last_daily_summary_date", today_str)
@@ -670,7 +717,7 @@ def background_worker():
 # ==================== FLASK ROUTES & LỆNH TELEGRAM ====================
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "running", "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
+    return jsonify({"status": "running", "version": CODE_VERSION, "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
 
 
 @app.route("/set_webhook", methods=["GET"])
@@ -696,17 +743,18 @@ def telegram_webhook():
     try:
         if cmd in ["/start", "/help"]:
             send_telegram(
-                "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m) — CẬU TƯ RONG</b>\n"
-                "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
-                "• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc 21:00)\n"
-                "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
-                "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
+                f"🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m — MA 59 / MA 19) — CẬU TƯ RONG</b>\n"
+                f"• Phiên bản: <code>{CODE_VERSION}</code>\n"
+                f"• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
+                f"• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc 21:00)\n"
+                f"• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
+                f"• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
                 chat_id,
             )
         elif cmd == "/status":
             trade = get_active_trade()
             if not trade:
-                send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét nến 5m tự động.", chat_id)
+                send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét MA 59 & MA 19 trên nến 5m.", chat_id)
             else:
                 be_txt = " (Đã dời BE)" if trade["be_moved"] else ""
                 send_telegram(
