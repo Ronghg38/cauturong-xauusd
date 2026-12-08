@@ -1,5 +1,4 @@
 import os
-import time
 import sqlite3
 import threading
 from datetime import datetime, timezone, timedelta
@@ -17,9 +16,6 @@ TELEGRAM_BOT_TOKEN = os.getenv(
 ).strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 
-# Tắt thông báo cập nhật/khởi động lại mặc định
-UPDATE_NOTIFY_ENABLED = os.getenv("UPDATE_NOTIFY_ENABLED", "0").strip() == "1"
-
 # Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
 DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
@@ -27,7 +23,6 @@ DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
 # Cấu hình giá vàng & quét lệnh
 GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
 GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0.0"))
-SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "60"))
 
 # Tham số chiến lược XAUUSD 5m: Đường MA 59 và MA 19 + ATR 14 + Swing 10
 MA_SLOW_LEN = 59
@@ -326,7 +321,7 @@ def build_summary_report(title_label: str = "21:00", target_date: str = None) ->
     )
 
 
-# ==================== TELEGRAM HELPER & AUTO WEBHOOK ====================
+# ==================== TELEGRAM HELPER ====================
 def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool:
     token = (bot_token or TELEGRAM_BOT_TOKEN).strip()
     target_chat = (chat_id or TELEGRAM_CHAT_ID).strip()
@@ -350,19 +345,13 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
         return False
 
 
-def setup_telegram_webhook():
-    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
-    if not TELEGRAM_BOT_TOKEN or not render_url:
-        return None
-    webhook_url = f"{render_url}/telegram"
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook"
-    try:
-        r = requests.post(api_url, json={"url": webhook_url}, timeout=12)
-        print("Kết quả đăng ký Webhook:", r.text)
-        return r.json()
-    except Exception as e:
-        print("Lỗi đăng ký Webhook:", e)
-        return {"ok": False, "error": str(e)}
+def check_daily_summary_if_due():
+    now_vn = datetime.now(VN_TZ)
+    today_str = now_vn.strftime("%Y-%m-%d")
+    if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
+        if get_meta("last_daily_summary_date") != today_str:
+            set_meta("last_daily_summary_date", today_str)
+            send_telegram(build_summary_report("21:00", today_str))
 
 
 # ==================== LẤY DỮ LIỆU & TÍNH MA 59 / MA 19 ====================
@@ -437,6 +426,7 @@ def fetch_xau_5m() -> pd.DataFrame:
 
 # ==================== LOGIC QUÉT LỆNH & THEO DÕI TP/SL ====================
 def process_market_cycle():
+    check_daily_summary_if_due()
     df = fetch_xau_5m()
     if df is None or df.empty or len(df) < 80:
         count = 0 if df is None else len(df)
@@ -626,37 +616,10 @@ def process_market_cycle():
     )
 
 
-# ==================== LUỒNG CHẠY NỀN ====================
-def background_worker():
-    time.sleep(3)
-    setup_telegram_webhook()
-    while True:
-        try:
-            now_vn = datetime.now(VN_TZ)
-            today_str = now_vn.strftime("%Y-%m-%d")
-
-            if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
-                if get_meta("last_daily_summary_date") != today_str:
-                    set_meta("last_daily_summary_date", today_str)
-                    send_telegram(build_summary_report("21:00", today_str))
-
-            weekday = now_vn.weekday()
-            if weekday == 5 and now_vn.hour >= 5:
-                time.sleep(300)
-                continue
-            if weekday == 6:
-                time.sleep(300)
-                continue
-
-            process_market_cycle()
-        except Exception as e:
-            print("Lỗi vòng lặp quét:", e)
-        time.sleep(SCAN_INTERVAL)
-
-
 # ==================== FLASK ROUTES & LỆNH TELEGRAM ====================
 @app.route("/", methods=["GET"])
 def health():
+    check_daily_summary_if_due()
     return jsonify({"status": "running", "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
 
 
@@ -722,7 +685,6 @@ def telegram_webhook():
 
 
 init_db()
-threading.Thread(target=background_worker, daemon=True).start()
 
 if __name__ == "__main__":
     port = int(os.getenv("PORT", "10000"))
