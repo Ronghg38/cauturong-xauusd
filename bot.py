@@ -347,14 +347,17 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
     }
     try:
         r = requests.post(url, json=payload, timeout=12)
+        if not r.ok:
+            print("Telegram sendMessage lỗi:", r.status_code, r.text)
         return r.ok
     except Exception as e:
         print("Lỗi gửi Telegram:", e)
         return False
 
 
-def send_trua_telegram(text: str) -> bool:
-    return send_telegram(text, chat_id=TRUA_CHAT_ID, bot_token=TRUA_BOT_TOKEN)
+def send_trua_telegram(text: str, chat_id: str = None) -> bool:
+    target = (chat_id or TRUA_CHAT_ID or TELEGRAM_CHAT_ID).strip()
+    return send_telegram(text, chat_id=target, bot_token=TRUA_BOT_TOKEN)
 
 
 def setup_telegram_webhook():
@@ -374,13 +377,61 @@ def setup_telegram_webhook():
 
 # ==================== LẤY DỮ LIỆU & TÍNH CHỈ BÁO ====================
 def fetch_xau_5m() -> pd.DataFrame:
-    df = yf.download(
-        GOLD_SYMBOL,
-        period="5d",
-        interval="5m",
-        progress=False,
-        auto_adjust=False,
-    )
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+    })
+
+    df = pd.DataFrame()
+    for _ in range(2):
+        try:
+            tmp = yf.download(
+                GOLD_SYMBOL,
+                period="5d",
+                interval="5m",
+                progress=False,
+                auto_adjust=False,
+                session=session,
+                threads=False,
+            )
+            if tmp is not None and not tmp.empty:
+                df = tmp
+                break
+        except Exception as e:
+            print("yfinance retry:", e)
+        time.sleep(1.0)
+
+    if df.empty:
+        for host in ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]:
+            try:
+                url = f"https://{host}/v8/finance/chart/{GOLD_SYMBOL}?range=5d&interval=5m"
+                r = session.get(url, timeout=12)
+                if not r.ok or not r.text.strip().startswith("{"):
+                    continue
+                data = r.json()
+                result = ((data.get("chart") or {}).get("result") or [None])[0]
+                if result:
+                    ts = result.get("timestamp") or []
+                    q = (((result.get("indicators") or {}).get("quote")) or [{}])[0]
+                    tmp = pd.DataFrame(
+                        {
+                            "Open": q.get("open"),
+                            "High": q.get("high"),
+                            "Low": q.get("low"),
+                            "Close": q.get("close"),
+                        },
+                        index=pd.to_datetime(ts, unit="s", utc=True).tz_convert(VN_TZ),
+                    )
+                    df = tmp.dropna()
+                    if not df.empty:
+                        break
+            except Exception as e:
+                print(f"Yahoo chart ({host}) lỗi:", e)
+
     if df is None or df.empty:
         return pd.DataFrame()
 
@@ -415,8 +466,9 @@ def fetch_xau_5m() -> pd.DataFrame:
 # ==================== LOGIC QUÉT LỆNH & THEO DÕI TP/SL ====================
 def process_market_cycle():
     df = fetch_xau_5m()
-    if len(df) < 210:
-        return "Chưa đủ dữ liệu nến 5m."
+    if df is None or df.empty or len(df) < 210:
+        count = 0 if df is None else len(df)
+        return f"Tạm thời chưa tải đủ dữ liệu nến 5m ({count}/210 nến)."
 
     prev_bar = df.iloc[-3]
     closed_bar = df.iloc[-2]
@@ -530,9 +582,8 @@ def process_market_cycle():
                 return f"Lệnh #{order_no} SELL hoàn thành TP3."
 
     last_scanned_bar = get_meta("last_scanned_bar")
-    if bar_time == last_scanned_bar:
-        return f"Đang theo dõi giá {format_price(current_price)}"
-    set_meta("last_scanned_bar", bar_time)
+    if bar_time != last_scanned_bar:
+        set_meta("last_scanned_bar", bar_time)
 
     buy_signal = (
         bar_close > float(closed_bar["ema200"])
@@ -596,7 +647,7 @@ def process_market_cycle():
         )
         return f"Đã phát tín hiệu Lệnh #{order_no} SELL."
 
-    return f"Chưa có tín hiệu mới | Giá: {format_price(current_price)}"
+    return f"Chưa có tín hiệu mới | Giá 5m hiện tại: <code>{format_price(current_price)}</code>"
 
 
 # ==================== LUỒNG CHẠY NỀN ====================
@@ -608,13 +659,11 @@ def background_worker():
             now_vn = datetime.now(VN_TZ)
             today_str = now_vn.strftime("%Y-%m-%d")
 
-            # Báo cáo Telegram buổi trưa (mặc định 12:00 VN)
             if TRUA_ENABLED and now_vn.hour == TRUA_HOUR and now_vn.minute >= TRUA_MINUTE:
                 if get_meta("last_trua_telegram_date") != today_str:
                     set_meta("last_trua_telegram_date", today_str)
                     send_trua_telegram(build_summary_report("BUỔI TRƯA", today_str))
 
-            # Thống kê thắng/thua cuối ngày (mặc định 22:30 VN)
             if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
                 if get_meta("last_daily_summary_date") != today_str:
                     set_meta("last_daily_summary_date", today_str)
@@ -652,46 +701,54 @@ def manual_set_webhook():
 @app.route("/telegram", methods=["POST"])
 def telegram_webhook():
     update = request.get_json(silent=True) or {}
-    msg = update.get("message") or {}
-    text = (msg.get("text") or "").strip().lower()
+    msg = update.get("message") or update.get("edited_message") or {}
+    raw_text = (msg.get("text") or "").strip()
+    cmd = raw_text.split()[0].lower().split("@")[0] if raw_text else ""
     chat_id = str((msg.get("chat") or {}).get("id") or TELEGRAM_CHAT_ID)
 
-    if text in ["/start", "/help"]:
-        send_telegram(
-            "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m) — CẬU TƯ RONG</b>\n"
-            "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
-            "• <code>/trua</code> — Xem thống kê thắng/thua buổi trưa\n"
-            "• <code>/daily</code> — Xem thống kê thắng/thua cuối ngày\n"
-            "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
-            "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
-            chat_id,
-        )
-    elif text == "/status":
-        trade = get_active_trade()
-        if not trade:
-            send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét nến 5m tự động.", chat_id)
-        else:
-            be_txt = " (Đã dời BE)" if trade["be_moved"] else ""
+    if not cmd:
+        return jsonify({"ok": True}), 200
+
+    try:
+        if cmd in ["/start", "/help"]:
             send_telegram(
-                f"📊 <b>LỆNH #{trade['order_no']} ĐANG THEO DÕI — {trade['side']} XAUUSD</b>\n"
-                f"• Mở lúc: {trade['opened_at']}\n"
-                f"• Entry: <code>{format_price(trade['entry'])}</code>\n"
-                f"• SL: <code>{format_price(trade['sl'])}</code>{be_txt}\n"
-                f"• TP1: <code>{format_price(trade['tp1'])}</code> {'✅' if trade['tp1_hit'] else '⏳'}\n"
-                f"• TP2: <code>{format_price(trade['tp2'])}</code> {'✅' if trade['tp2_hit'] else '⏳'}\n"
-                f"• TP3: <code>{format_price(trade['tp3'])}</code> {'✅' if trade['tp3_hit'] else '⏳'}",
+                "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m) — CẬU TƯ RONG</b>\n"
+                "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
+                "• <code>/trua</code> — Xem thống kê thắng/thua buổi trưa\n"
+                "• <code>/daily</code> — Xem thống kê thắng/thua cuối ngày\n"
+                "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
+                "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
                 chat_id,
             )
-    elif text == "/trua":
-        send_trua_telegram(build_summary_report("BUỔI TRƯA"))
-    elif text == "/daily":
-        send_telegram(build_summary_report("CUỐI NGÀY"), chat_id)
-    elif text == "/check":
-        res = process_market_cycle()
-        send_telegram(f"🔄 Đã kiểm tra xong: {res}", chat_id)
-    elif text == "/reset":
-        update_trade_fields(status="CLOSED")
-        send_telegram("🧹 Đã xóa trạng thái lệnh cũ. Bot sẽ báo ngay khi xuất hiện tín hiệu mới.", chat_id)
+        elif cmd == "/status":
+            trade = get_active_trade()
+            if not trade:
+                send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét nến 5m tự động.", chat_id)
+            else:
+                be_txt = " (Đã dời BE)" if trade["be_moved"] else ""
+                send_telegram(
+                    f"📊 <b>LỆNH #{trade['order_no']} ĐANG THEO DÕI — {trade['side']} XAUUSD</b>\n"
+                    f"• Mở lúc: {trade['opened_at']}\n"
+                    f"• Entry: <code>{format_price(trade['entry'])}</code>\n"
+                    f"• SL: <code>{format_price(trade['sl'])}</code>{be_txt}\n"
+                    f"• TP1: <code>{format_price(trade['tp1'])}</code> {'✅' if trade['tp1_hit'] else '⏳'}\n"
+                    f"• TP2: <code>{format_price(trade['tp2'])}</code> {'✅' if trade['tp2_hit'] else '⏳'}\n"
+                    f"• TP3: <code>{format_price(trade['tp3'])}</code> {'✅' if trade['tp3_hit'] else '⏳'}",
+                    chat_id,
+                )
+        elif cmd == "/trua":
+            send_trua_telegram(build_summary_report("BUỔI TRƯA"), chat_id=chat_id)
+        elif cmd == "/daily":
+            send_telegram(build_summary_report("CUỐI NGÀY"), chat_id)
+        elif cmd == "/check":
+            res = process_market_cycle()
+            send_telegram(f"🔄 <b>Kết quả kiểm tra:</b> {res}", chat_id)
+        elif cmd == "/reset":
+            update_trade_fields(status="CLOSED")
+            send_telegram("🧹 Đã xóa trạng thái lệnh cũ. Bot sẽ báo ngay khi xuất hiện tín hiệu mới.", chat_id)
+    except Exception as e:
+        print("Lỗi xử lý lệnh Telegram:", e)
+        send_telegram(f"⚠️ Bot gặp lỗi khi xử lý <code>{cmd}</code>: <code>{e}</code>", chat_id)
 
     return jsonify({"ok": True}), 200
 
