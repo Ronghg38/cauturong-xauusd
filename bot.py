@@ -7,7 +7,6 @@ from datetime import datetime, timezone, timedelta
 import numpy as np
 import pandas as pd
 import requests
-import yfinance as yf
 from flask import Flask, request, jsonify
 
 app = Flask(__name__)
@@ -378,58 +377,42 @@ def fetch_xau_5m() -> pd.DataFrame:
     })
 
     df = pd.DataFrame()
-    for _ in range(2):
-        try:
-            tmp = yf.download(
-                GOLD_SYMBOL,
-                period="5d",
-                interval="5m",
-                progress=False,
-                auto_adjust=False,
-                session=session,
-                threads=False,
-            )
-            if tmp is not None and not tmp.empty:
-                df = tmp
-                break
-        except Exception as e:
-            print("yfinance retry:", e)
-        time.sleep(1.0)
-
-    if df.empty:
-        for host in ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]:
+    for host in ["query1.finance.yahoo.com", "query2.finance.yahoo.com"]:
+        for sym in [GOLD_SYMBOL, "XAUUSD=X"]:
             try:
-                url = f"https://{host}/v8/finance/chart/{GOLD_SYMBOL}?range=5d&interval=5m"
+                url = f"https://{host}/v8/finance/chart/{sym}?range=5d&interval=5m"
                 r = session.get(url, timeout=12)
                 if not r.ok or not r.text.strip().startswith("{"):
                     continue
                 data = r.json()
                 result = ((data.get("chart") or {}).get("result") or [None])[0]
-                if result:
-                    ts = result.get("timestamp") or []
-                    q = (((result.get("indicators") or {}).get("quote")) or [{}])[0]
-                    tmp = pd.DataFrame(
-                        {
-                            "Open": q.get("open"),
-                            "High": q.get("high"),
-                            "Low": q.get("low"),
-                            "Close": q.get("close"),
-                        },
-                        index=pd.to_datetime(ts, unit="s", utc=True).tz_convert(VN_TZ),
-                    )
-                    df = tmp.dropna()
-                    if not df.empty:
-                        break
+                if not result:
+                    continue
+                ts = result.get("timestamp") or []
+                q = (((result.get("indicators") or {}).get("quote")) or [{}])[0]
+                if not ts or not q:
+                    continue
+                tmp = pd.DataFrame(
+                    {
+                        "Open": q.get("open"),
+                        "High": q.get("high"),
+                        "Low": q.get("low"),
+                        "Close": q.get("close"),
+                    },
+                    index=pd.to_datetime(ts, unit="s", utc=True).tz_convert(VN_TZ),
+                ).dropna()
+                if len(tmp) >= 80:
+                    df = tmp
+                    break
             except Exception as e:
-                print(f"Yahoo chart ({host}) lỗi:", e)
+                print(f"Chart ({host}/{sym}) lỗi:", e)
+        if not df.empty:
+            break
 
     if df is None or df.empty:
         return pd.DataFrame()
 
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = [c[0] for c in df.columns]
-
-    df = df[["Open", "High", "Low", "Close"]].dropna().copy()
+    df = df[["Open", "High", "Low", "Close"]].copy()
     for col in ["Open", "High", "Low", "Close"]:
         df[col] = df[col].astype(float) + GOLD_OFFSET
 
