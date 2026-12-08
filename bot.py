@@ -22,7 +22,7 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 # Bật/tắt thông báo khi cập nhật / khởi động bản mới xong (mặc định bật = "1")
 UPDATE_NOTIFY_ENABLED = os.getenv("UPDATE_NOTIFY_ENABLED", "1").strip() == "1"
 
-# Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN
+# Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN (có thể ghi đè qua biến môi trường)
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
 DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
 
@@ -370,9 +370,14 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
         return False
 
 
-def notify_update_completed():
+def notify_update_once():
+    """Chỉ gửi thông báo cập nhật đúng 1 lần duy nhất cho mỗi phiên bản code."""
     if not UPDATE_NOTIFY_ENABLED:
         return
+    if get_meta("last_notified_version") == CODE_VERSION:
+        return
+    set_meta("last_notified_version", CODE_VERSION)
+
     now_str = datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
     active = get_active_trade()
     active_line = (
@@ -689,7 +694,7 @@ def process_market_cycle():
 def background_worker():
     time.sleep(3)
     setup_telegram_webhook()
-    notify_update_completed()
+    notify_update_once()
     while True:
         try:
             now_vn = datetime.now(VN_TZ)
@@ -746,7 +751,7 @@ def telegram_webhook():
                 f"🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m — MA 59 / MA 19) — CẬU TƯ RONG</b>\n"
                 f"• Phiên bản: <code>{CODE_VERSION}</code>\n"
                 f"• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
-                f"• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc 21:00)\n"
+                f"• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc {DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d})\n"
                 f"• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
                 f"• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
                 chat_id,
@@ -768,7 +773,7 @@ def telegram_webhook():
                     chat_id,
                 )
         elif cmd == "/daily":
-            send_telegram(build_summary_report("21:00"), chat_id)
+            send_telegram(build_summary_report(f"{DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d}"), chat_id)
         elif cmd == "/check":
             res = process_market_cycle()
             send_telegram(f"🔄 <b>Kết quả kiểm tra:</b> {res}", chat_id)
