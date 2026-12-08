@@ -37,7 +37,7 @@ def load_env_file(path=".env"):
 load_env_file()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 
 # Optional key protecting manual/API endpoints. Set a long random value.
 API_KEY = os.getenv("API_KEY", "").strip()
