@@ -1,6 +1,5 @@
 import os
 import time
-import hashlib
 import sqlite3
 import threading
 from datetime import datetime, timezone, timedelta
@@ -19,10 +18,10 @@ TELEGRAM_BOT_TOKEN = os.getenv(
 ).strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 
-# Tắt thông báo cập nhật/khởi động lại (mặc định tắt = "0", bật lại đặt "1")
+# Tắt thông báo cập nhật/khởi động lại mặc định
 UPDATE_NOTIFY_ENABLED = os.getenv("UPDATE_NOTIFY_ENABLED", "0").strip() == "1"
 
-# Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN (có thể ghi đè qua biến môi trường)
+# Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN
 DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
 DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
 
@@ -44,20 +43,6 @@ TP3_ATR_MULT = 3.6
 DB_PATH = "signal_bot.db"
 VN_TZ = timezone(timedelta(hours=7))
 db_lock = threading.Lock()
-
-
-def get_code_version() -> str:
-    commit = (os.getenv("RENDER_GIT_COMMIT") or os.getenv("GIT_COMMIT") or "").strip()
-    if commit:
-        return commit[:7]
-    try:
-        with open(__file__, "rb") as f:
-            return hashlib.md5(f.read()).hexdigest()[:7]
-    except Exception:
-        return "v1.0"
-
-
-CODE_VERSION = get_code_version()
 
 
 # ==================== DATABASE ====================
@@ -342,7 +327,7 @@ def build_summary_report(title_label: str = "21:00", target_date: str = None) ->
     )
 
 
-# ==================== TELEGRAM HELPER, UPDATE NOTICE & AUTO WEBHOOK ====================
+# ==================== TELEGRAM HELPER & AUTO WEBHOOK ====================
 def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool:
     token = (bot_token or TELEGRAM_BOT_TOKEN).strip()
     target_chat = (chat_id or TELEGRAM_CHAT_ID).strip()
@@ -364,33 +349,6 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
     except Exception as e:
         print("Lỗi gửi Telegram:", e)
         return False
-
-
-def notify_update_once():
-    if not UPDATE_NOTIFY_ENABLED:
-        return
-    if get_meta("last_notified_version") == CODE_VERSION:
-        return
-    set_meta("last_notified_version", CODE_VERSION)
-
-    now_str = datetime.now(VN_TZ).strftime("%H:%M:%S %d/%m/%Y")
-    active = get_active_trade()
-    active_line = (
-        f"\n• Lệnh đang giữ: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
-        if active
-        else "\n• Lệnh đang giữ: Không có (đang canh tín hiệu mới)"
-    )
-    msg = (
-        f"🔔 <b>CẬP NHẬT BOT XAUUSD THÀNH CÔNG</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"• Thời gian cập nhật: <b>{now_str}</b>\n"
-        f"• Phiên bản code: <code>{CODE_VERSION}</code>\n"
-        f"• Chiến lược: <b>MA 19 & MA 59 (5m)</b>\n"
-        f"• Thống kê tự động: <b>{DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d}</b> hằng ngày{active_line}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>Bot đã sẵn sàng quét giá & gửi tín hiệu tự động.</i>"
-    )
-    send_telegram(msg)
 
 
 def setup_telegram_webhook():
@@ -689,7 +647,6 @@ def process_market_cycle():
 def background_worker():
     time.sleep(3)
     setup_telegram_webhook()
-    notify_update_once()
     while True:
         try:
             now_vn = datetime.now(VN_TZ)
@@ -717,7 +674,7 @@ def background_worker():
 # ==================== FLASK ROUTES & LỆNH TELEGRAM ====================
 @app.route("/", methods=["GET"])
 def health():
-    return jsonify({"status": "running", "version": CODE_VERSION, "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
+    return jsonify({"status": "running", "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
 
 
 @app.route("/set_webhook", methods=["GET"])
@@ -743,12 +700,11 @@ def telegram_webhook():
     try:
         if cmd in ["/start", "/help"]:
             send_telegram(
-                f"🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m — MA 59 / MA 19) — CẬU TƯ RONG</b>\n"
-                f"• Phiên bản: <code>{CODE_VERSION}</code>\n"
-                f"• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
-                f"• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc {DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d})\n"
-                f"• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
-                f"• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
+                "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m — MA 59 / MA 19) — CẬU TƯ RONG</b>\n"
+                "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
+                "• <code>/daily</code> — Xem thống kê thắng/thua (tự động lúc 21:00)\n"
+                "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
+                "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
                 chat_id,
             )
         elif cmd == "/status":
