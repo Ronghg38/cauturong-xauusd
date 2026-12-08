@@ -18,16 +18,9 @@ TELEGRAM_BOT_TOKEN = os.getenv(
 ).strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 
-# Cấu hình Telegram báo cáo buổi trưa (mặc định 12:00 giờ VN)
-TRUA_ENABLED = os.getenv("TRUA_ENABLED", "1").strip() == "1"
-TRUA_HOUR = int(os.getenv("TRUA_HOUR", "12"))
-TRUA_MINUTE = int(os.getenv("TRUA_MINUTE", "0"))
-TRUA_CHAT_ID = os.getenv("TRUA_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
-TRUA_BOT_TOKEN = os.getenv("TRUA_BOT_TOKEN", "").strip() or TELEGRAM_BOT_TOKEN
-
-# Cấu hình tổng kết thắng/thua cuối ngày (mặc định 22:30 giờ VN)
-DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "22"))
-DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "30"))
+# Thống kê thắng/thua cuối ngày lúc 21:00 giờ VN
+DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
+DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
 
 # Cấu hình giá vàng & quét lệnh
 GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
@@ -256,7 +249,7 @@ def format_price(val: float) -> str:
     return f"{val:,.3f}"
 
 
-def build_summary_report(title_label: str = "CUỐI NGÀY", target_date: str = None) -> str:
+def build_summary_report(title_label: str = "21:00", target_date: str = None) -> str:
     now_vn = datetime.now(VN_TZ)
     date_str = target_date or now_vn.strftime("%Y-%m-%d")
     display_date = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d/%m/%Y")
@@ -353,11 +346,6 @@ def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool
     except Exception as e:
         print("Lỗi gửi Telegram:", e)
         return False
-
-
-def send_trua_telegram(text: str, chat_id: str = None) -> bool:
-    target = (chat_id or TRUA_CHAT_ID or TELEGRAM_CHAT_ID).strip()
-    return send_telegram(text, chat_id=target, bot_token=TRUA_BOT_TOKEN)
 
 
 def setup_telegram_webhook():
@@ -523,239 +511,5 @@ def process_market_cycle():
                     f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE (BUY XAUUSD 5m)</b>\n"
                     f"• TP2 đạt: <code>{format_price(tp2)}</code>\n"
                     f"• SL mới (BE): <code>{format_price(entry)}</code>\n"
-                    f"• Gồng tiếp TP3: <code>{format_price(tp3)}</code>"
-                )
-
-            if not trade["tp3_hit"] and high_check >= tp3:
-                record_closed_trade(trade, tp3, "WIN", tp3_hit_override=1)
-                update_trade_fields(tp3_hit=1, status="CLOSED")
-                send_telegram(
-                    f"🏆 <b>LỆNH #{order_no} — CHẠM FULL TP3 (BUY XAUUSD 5m)</b>\n"
-                    f"• Entry: <code>{format_price(entry)}</code>\n"
-                    f"• TP3 đạt: <code>{format_price(tp3)}</code>\n"
-                    f"• Đã chốt Lệnh #{order_no}, chuyển sang canh lệnh tiếp theo."
-                )
-                return f"Lệnh #{order_no} BUY hoàn thành TP3."
-
-        elif side == "SELL":
-            if high_check >= sl:
-                is_be = bool(trade["be_moved"])
-                outcome = "BE" if is_be else "LOSS"
-                be_note = " (Đóng hòa vốn BE)" if is_be else ""
-                record_closed_trade(trade, sl, outcome)
-                update_trade_fields(status="CLOSED")
-                send_telegram(
-                    f"🛑 <b>LỆNH #{order_no} — CHẠM STOP LOSS (SELL XAUUSD 5m)</b>\n"
-                    f"• Entry: <code>{format_price(entry)}</code>\n"
-                    f"• Mức SL: <code>{format_price(sl)}</code>{be_note}\n"
-                    f"• Giá hiện tại: <code>{format_price(current_price)}</code>"
-                )
-                return f"Lệnh #{order_no} SELL đã chạm SL."
-
-            if not trade["tp1_hit"] and low_check <= tp1:
-                update_trade_fields(tp1_hit=1)
-                send_telegram(
-                    f"✅ <b>LỆNH #{order_no} — CHẠM TP1 (SELL XAUUSD 5m)</b>\n"
-                    f"• Entry: <code>{format_price(entry)}</code>\n"
-                    f"• TP1: <code>{format_price(tp1)}</code>\n"
-                    f"• Mục tiêu tiếp: TP2 <code>{format_price(tp2)}</code> | TP3 <code>{format_price(tp3)}</code>"
-                )
-
-            if not trade["tp2_hit"] and low_check <= tp2:
-                update_trade_fields(tp2_hit=1, sl=entry, be_moved=1)
-                send_telegram(
-                    f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE (SELL XAUUSD 5m)</b>\n"
-                    f"• TP2 đạt: <code>{format_price(tp2)}</code>\n"
-                    f"• SL mới (BE): <code>{format_price(entry)}</code>\n"
-                    f"• Gồng tiếp TP3: <code>{format_price(tp3)}</code>"
-                )
-
-            if not trade["tp3_hit"] and low_check <= tp3:
-                record_closed_trade(trade, tp3, "WIN", tp3_hit_override=1)
-                update_trade_fields(tp3_hit=1, status="CLOSED")
-                send_telegram(
-                    f"🏆 <b>LỆNH #{order_no} — CHẠM FULL TP3 (SELL XAUUSD 5m)</b>\n"
-                    f"• Entry: <code>{format_price(entry)}</code>\n"
-                    f"• TP3 đạt: <code>{format_price(tp3)}</code>\n"
-                    f"• Đã chốt Lệnh #{order_no}, chuyển sang canh lệnh tiếp theo."
-                )
-                return f"Lệnh #{order_no} SELL hoàn thành TP3."
-
-    last_scanned_bar = get_meta("last_scanned_bar")
-    if bar_time != last_scanned_bar:
-        set_meta("last_scanned_bar", bar_time)
-
-    buy_signal = (
-        bar_close > float(closed_bar["ema200"])
-        and float(prev_bar["Close"]) <= float(prev_bar["wave_high"])
-        and bar_close > float(closed_bar["wave_high"])
-    )
-
-    sell_signal = (
-        bar_close < float(closed_bar["ema200"])
-        and float(prev_bar["Close"]) >= float(prev_bar["wave_low"])
-        and bar_close < float(closed_bar["wave_low"])
-    )
-
-    today_str = datetime.now(VN_TZ).strftime("%Y-%m-%d")
-
-    if buy_signal and not get_active_trade():
-        order_no = get_next_order_no(today_str)
-        entry = round(bar_close, 3)
-        swing_sl = float(closed_bar["swing_low"]) - 0.3 * atr
-        atr_sl = entry - SL_ATR_MULT * atr
-        sl = round(min(swing_sl, atr_sl), 3)
-        tp1 = round(entry + TP1_ATR_MULT * atr, 3)
-        tp2 = round(entry + TP2_ATR_MULT * atr, 3)
-        tp3 = round(entry + TP3_ATR_MULT * atr, 3)
-
-        save_new_trade(order_no, today_str, "BUY", entry, sl, tp1, tp2, tp3, bar_time)
-        send_telegram(
-            f"🟢 <b>LỆNH #{order_no} — BUY XAUUSD (5m)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
-            f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
-            f"• <b>TP1:</b> <code>{format_price(tp1)}</code>\n"
-            f"• <b>TP2 (BE):</b> <code>{format_price(tp2)}</code>\n"
-            f"• <b>TP3:</b> <code>{format_price(tp3)}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"<i>Bot sẽ tự động báo khi chạm TP1, TP2 (dời SL về Entry), TP3 hoặc SL.</i>"
-        )
-        return f"Đã phát tín hiệu Lệnh #{order_no} BUY."
-
-    if sell_signal and not get_active_trade():
-        order_no = get_next_order_no(today_str)
-        entry = round(bar_close, 3)
-        swing_sl = float(closed_bar["swing_high"]) + 0.3 * atr
-        atr_sl = entry + SL_ATR_MULT * atr
-        sl = round(max(swing_sl, atr_sl), 3)
-        tp1 = round(entry - TP1_ATR_MULT * atr, 3)
-        tp2 = round(entry - TP2_ATR_MULT * atr, 3)
-        tp3 = round(entry - TP3_ATR_MULT * atr, 3)
-
-        save_new_trade(order_no, today_str, "SELL", entry, sl, tp1, tp2, tp3, bar_time)
-        send_telegram(
-            f"🔴 <b>LỆNH #{order_no} — SELL XAUUSD (5m)</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
-            f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
-            f"• <b>TP1:</b> <code>{format_price(tp1)}</code>\n"
-            f"• <b>TP2 (BE):</b> <code>{format_price(tp2)}</code>\n"
-            f"• <b>TP3:</b> <code>{format_price(tp3)}</code>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"<i>Bot sẽ tự động báo khi chạm TP1, TP2 (dời SL về Entry), TP3 hoặc SL.</i>"
-        )
-        return f"Đã phát tín hiệu Lệnh #{order_no} SELL."
-
-    return f"Chưa có tín hiệu mới | Giá 5m hiện tại: <code>{format_price(current_price)}</code>"
-
-
-# ==================== LUỒNG CHẠY NỀN ====================
-def background_worker():
-    time.sleep(3)
-    setup_telegram_webhook()
-    while True:
-        try:
-            now_vn = datetime.now(VN_TZ)
-            today_str = now_vn.strftime("%Y-%m-%d")
-
-            if TRUA_ENABLED and now_vn.hour == TRUA_HOUR and now_vn.minute >= TRUA_MINUTE:
-                if get_meta("last_trua_telegram_date") != today_str:
-                    set_meta("last_trua_telegram_date", today_str)
-                    send_trua_telegram(build_summary_report("BUỔI TRƯA", today_str))
-
-            if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
-                if get_meta("last_daily_summary_date") != today_str:
-                    set_meta("last_daily_summary_date", today_str)
-                    send_telegram(build_summary_report("CUỐI NGÀY", today_str))
-
-            weekday = now_vn.weekday()
-            if weekday == 5 and now_vn.hour >= 5:
-                time.sleep(300)
-                continue
-            if weekday == 6:
-                time.sleep(300)
-                continue
-
-            process_market_cycle()
-        except Exception as e:
-            print("Lỗi vòng lặp quét:", e)
-        time.sleep(SCAN_INTERVAL)
-
-
-# ==================== FLASK ROUTES & LỆNH TELEGRAM ====================
-@app.route("/", methods=["GET"])
-def health():
-    return jsonify({"status": "running", "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
-
-
-@app.route("/set_webhook", methods=["GET"])
-def manual_set_webhook():
-    base_url = request.url_root.replace("http://", "https://").rstrip("/")
-    webhook_url = f"{base_url}/telegram"
-    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook"
-    r = requests.post(api_url, json={"url": webhook_url}, timeout=12)
-    return jsonify({"webhook_url": webhook_url, "telegram_response": r.json()}), 200
-
-
-@app.route("/telegram", methods=["POST"])
-def telegram_webhook():
-    update = request.get_json(silent=True) or {}
-    msg = update.get("message") or update.get("edited_message") or {}
-    raw_text = (msg.get("text") or "").strip()
-    cmd = raw_text.split()[0].lower().split("@")[0] if raw_text else ""
-    chat_id = str((msg.get("chat") or {}).get("id") or TELEGRAM_CHAT_ID)
-
-    if not cmd:
-        return jsonify({"ok": True}), 200
-
-    try:
-        if cmd in ["/start", "/help"]:
-            send_telegram(
-                "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m) — CẬU TƯ RONG</b>\n"
-                "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
-                "• <code>/trua</code> — Xem thống kê thắng/thua buổi trưa\n"
-                "• <code>/daily</code> — Xem thống kê thắng/thua cuối ngày\n"
-                "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
-                "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
-                chat_id,
-            )
-        elif cmd == "/status":
-            trade = get_active_trade()
-            if not trade:
-                send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét nến 5m tự động.", chat_id)
-            else:
-                be_txt = " (Đã dời BE)" if trade["be_moved"] else ""
-                send_telegram(
-                    f"📊 <b>LỆNH #{trade['order_no']} ĐANG THEO DÕI — {trade['side']} XAUUSD</b>\n"
-                    f"• Mở lúc: {trade['opened_at']}\n"
-                    f"• Entry: <code>{format_price(trade['entry'])}</code>\n"
-                    f"• SL: <code>{format_price(trade['sl'])}</code>{be_txt}\n"
-                    f"• TP1: <code>{format_price(trade['tp1'])}</code> {'✅' if trade['tp1_hit'] else '⏳'}\n"
-                    f"• TP2: <code>{format_price(trade['tp2'])}</code> {'✅' if trade['tp2_hit'] else '⏳'}\n"
-                    f"• TP3: <code>{format_price(trade['tp3'])}</code> {'✅' if trade['tp3_hit'] else '⏳'}",
-                    chat_id,
-                )
-        elif cmd == "/trua":
-            send_trua_telegram(build_summary_report("BUỔI TRƯA"), chat_id=chat_id)
-        elif cmd == "/daily":
-            send_telegram(build_summary_report("CUỐI NGÀY"), chat_id)
-        elif cmd == "/check":
-            res = process_market_cycle()
-            send_telegram(f"🔄 <b>Kết quả kiểm tra:</b> {res}", chat_id)
-        elif cmd == "/reset":
-            update_trade_fields(status="CLOSED")
-            send_telegram("🧹 Đã xóa trạng thái lệnh cũ. Bot sẽ báo ngay khi xuất hiện tín hiệu mới.", chat_id)
-    except Exception as e:
-        print("Lỗi xử lý lệnh Telegram:", e)
-        send_telegram(f"⚠️ Bot gặp lỗi khi xử lý <code>{cmd}</code>: <code>{e}</code>", chat_id)
-
-    return jsonify({"ok": True}), 200
-
-
-init_db()
-threading.Thread(target=background_worker, daemon=True).start()
-
-if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+                    f"• Gồng tiếp TP3: 
+            
