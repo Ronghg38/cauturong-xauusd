@@ -12,18 +12,29 @@ from flask import Flask, request, jsonify
 
 app = Flask(__name__)
 
-# ==================== CẤU HÌNH BIẾN MÔI TRƯỜNG ====================
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
+# ==================== CẤU HÌNH TELEGRAM & BIẾN MÔI TRƯỜNG ====================
+TELEGRAM_BOT_TOKEN = os.getenv(
+    "TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU"
+).strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
+
+# Cấu hình Telegram báo cáo buổi trưa (mặc định 12:00 giờ VN)
+TRUA_ENABLED = os.getenv("TRUA_ENABLED", "1").strip() == "1"
+TRUA_HOUR = int(os.getenv("TRUA_HOUR", "12"))
+TRUA_MINUTE = int(os.getenv("TRUA_MINUTE", "0"))
+TRUA_CHAT_ID = os.getenv("TRUA_CHAT_ID", "").strip() or TELEGRAM_CHAT_ID
+TRUA_BOT_TOKEN = os.getenv("TRUA_BOT_TOKEN", "").strip() or TELEGRAM_BOT_TOKEN
+
+# Cấu hình tổng kết thắng/thua cuối ngày (mặc định 22:30 giờ VN)
+DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "22"))
+DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "30"))
+
+# Cấu hình giá vàng & quét lệnh
 GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
 GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0.0"))
 SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", "60"))
 
-# Giờ gửi thống kê thắng/thua cuối ngày (mặc định 22:30 giờ VN)
-DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "22"))
-DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "30"))
-
-# Tham số theo cấu hình LongX AI Signal
+# Tham số chiến lược XAUUSD 5m (EMA 200/34, ATR 14, Swing 10)
 EMA_TREND_LEN = 200
 EMA_WAVE_LEN = 34
 ATR_LEN = 14
@@ -140,12 +151,23 @@ def get_active_trade():
         return dict(row) if row and row["status"] == "OPEN" else None
 
 
-def save_new_trade(order_no: int, trade_date: str, side: str, entry: float, sl: float, tp1: float, tp2: float, tp3: float, bar_time: str):
+def save_new_trade(
+    order_no: int,
+    trade_date: str,
+    side: str,
+    entry: float,
+    sl: float,
+    tp1: float,
+    tp2: float,
+    tp3: float,
+    bar_time: str,
+):
     now_str = datetime.now(VN_TZ).strftime("%H:%M %d/%m/%Y")
     with db_lock:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO active_trade (
                 id, order_no, trade_date, status, side, entry, sl, initial_sl, tp1, tp2, tp3,
                 tp1_hit, tp2_hit, tp3_hit, be_moved, bar_time, opened_at
@@ -167,7 +189,9 @@ def save_new_trade(order_no: int, trade_date: str, side: str, entry: float, sl: 
                 be_moved=0,
                 bar_time=excluded.bar_time,
                 opened_at=excluded.opened_at
-        """, (order_no, trade_date, side, entry, sl, sl, tp1, tp2, tp3, bar_time, now_str))
+            """,
+            (order_no, trade_date, side, entry, sl, sl, tp1, tp2, tp3, bar_time, now_str),
+        )
         conn.commit()
         conn.close()
 
@@ -203,15 +227,27 @@ def record_closed_trade(trade: dict, exit_price: float, outcome: str, tp3_hit_ov
     with db_lock:
         conn = sqlite3.connect(DB_PATH)
         cur = conn.cursor()
-        cur.execute("""
+        cur.execute(
+            """
             INSERT INTO trade_history (
                 order_no, trade_date, side, entry, exit_price, outcome,
                 points, tp1_hit, tp2_hit, tp3_hit, closed_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            order_no, trade_date, side, entry, float(exit_price), outcome,
-            points, tp1_hit, tp2_hit, tp3_hit, closed_at
-        ))
+            """,
+            (
+                order_no,
+                trade_date,
+                side,
+                entry,
+                float(exit_price),
+                outcome,
+                points,
+                tp1_hit,
+                tp2_hit,
+                tp3_hit,
+                closed_at,
+            ),
+        )
         conn.commit()
         conn.close()
 
@@ -220,7 +256,7 @@ def format_price(val: float) -> str:
     return f"{val:,.3f}"
 
 
-def build_daily_summary(target_date: str = None) -> str:
+def build_summary_report(title_label: str = "CUỐI NGÀY", target_date: str = None) -> str:
     now_vn = datetime.now(VN_TZ)
     date_str = target_date or now_vn.strftime("%Y-%m-%d")
     display_date = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d/%m/%Y")
@@ -229,7 +265,10 @@ def build_daily_summary(target_date: str = None) -> str:
         conn = sqlite3.connect(DB_PATH)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
-        cur.execute("SELECT * FROM trade_history WHERE trade_date = ? ORDER BY order_no ASC, id ASC", (date_str,))
+        cur.execute(
+            "SELECT * FROM trade_history WHERE trade_date = ? ORDER BY order_no ASC, id ASC",
+            (date_str,),
+        )
         rows = [dict(r) for r in cur.fetchall()]
         conn.close()
 
@@ -238,12 +277,13 @@ def build_daily_summary(target_date: str = None) -> str:
     if not rows:
         active_line = (
             f"\n• Lệnh đang mở: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
-            if active else "\n• Lệnh đang mở: Không có"
+            if active
+            else "\n• Lệnh đang mở: Không có"
         )
         return (
-            f"📒 <b>THỐNG KÊ CUỐI NGÀY — {display_date}</b>\n"
+            f"📒 <b>THỐNG KÊ {title_label} — {display_date}</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"Hôm nay chưa có lệnh nào đóng kết quả.{active_line}"
+            f"Hiện chưa có lệnh nào đóng kết quả.{active_line}"
         )
 
     win_count = sum(1 for r in rows if r["outcome"] == "WIN")
@@ -268,15 +308,18 @@ def build_daily_summary(target_date: str = None) -> str:
         if r["tp3_hit"]:
             tp_marks.append("TP3")
         tp_txt = f" [{', '.join(tp_marks)}]" if tp_marks else ""
-        detail_lines.append(f"<b>Lệnh #{no}</b> | <b>{r['side']}</b> ({r['closed_at']}) — {badge}{tp_txt}: <code>{pt_str}</code> giá")
+        detail_lines.append(
+            f"<b>Lệnh #{no}</b> | <b>{r['side']}</b> ({r['closed_at']}) — {badge}{tp_txt}: <code>{pt_str}</code> giá"
+        )
 
     active_txt = (
         f"\n• Đang chạy dở: <b>Lệnh #{active['order_no']} — {active['side']}</b> @ <code>{format_price(active['entry'])}</code>"
-        if active else ""
+        if active
+        else ""
     )
 
     return (
-        f"📒 <b>BẢNG THỐNG KÊ THẮNG / THUA CUỐI NGÀY</b>\n"
+        f"📒 <b>BẢNG THỐNG KÊ THẮNG / THUA ({title_label})</b>\n"
         f"📅 Ngày: <b>{display_date}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"• Tổng lệnh đã chốt: <b>{total_closed}</b>\n"
@@ -288,13 +331,14 @@ def build_daily_summary(target_date: str = None) -> str:
     )
 
 
-# ==================== TELEGRAM HELPER ====================
-def send_telegram(text: str, chat_id: str = None) -> bool:
-    target_chat = chat_id or TELEGRAM_CHAT_ID
-    if not TELEGRAM_BOT_TOKEN or not target_chat:
+# ==================== TELEGRAM HELPER & AUTO WEBHOOK ====================
+def send_telegram(text: str, chat_id: str = None, bot_token: str = None) -> bool:
+    token = (bot_token or TELEGRAM_BOT_TOKEN).strip()
+    target_chat = (chat_id or TELEGRAM_CHAT_ID).strip()
+    if not token or not target_chat:
         print("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID")
         return False
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
         "chat_id": target_chat,
         "text": text,
@@ -307,6 +351,25 @@ def send_telegram(text: str, chat_id: str = None) -> bool:
     except Exception as e:
         print("Lỗi gửi Telegram:", e)
         return False
+
+
+def send_trua_telegram(text: str) -> bool:
+    return send_telegram(text, chat_id=TRUA_CHAT_ID, bot_token=TRUA_BOT_TOKEN)
+
+
+def setup_telegram_webhook():
+    render_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not TELEGRAM_BOT_TOKEN or not render_url:
+        return None
+    webhook_url = f"{render_url}/telegram"
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook"
+    try:
+        r = requests.post(api_url, json={"url": webhook_url}, timeout=12)
+        print("Kết quả đăng ký Webhook:", r.text)
+        return r.json()
+    except Exception as e:
+        print("Lỗi đăng ký Webhook:", e)
+        return {"ok": False, "error": str(e)}
 
 
 # ==================== LẤY DỮ LIỆU & TÍNH CHỈ BÁO ====================
@@ -517,4 +580,125 @@ def process_market_cycle():
         sl = round(max(swing_sl, atr_sl), 3)
         tp1 = round(entry - TP1_ATR_MULT * atr, 3)
         tp2 = round(entry - TP2_ATR_MULT * atr, 3)
-        tp3 = round(en
+        tp3 = round(entry - TP3_ATR_MULT * atr, 3)
+
+        save_new_trade(order_no, today_str, "SELL", entry, sl, tp1, tp2, tp3, bar_time)
+        send_telegram(
+            f"🔴 <b>LỆNH #{order_no} — SELL XAUUSD (5m)</b>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"• <b>ENTRY:</b> <code>{format_price(entry)}</code>\n"
+            f"• <b>STOP LOSS:</b> <code>{format_price(sl)}</code>\n"
+            f"• <b>TP1:</b> <code>{format_price(tp1)}</code>\n"
+            f"• <b>TP2 (BE):</b> <code>{format_price(tp2)}</code>\n"
+            f"• <b>TP3:</b> <code>{format_price(tp3)}</code>\n"
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"<i>Bot sẽ tự động báo khi chạm TP1, TP2 (dời SL về Entry), TP3 hoặc SL.</i>"
+        )
+        return f"Đã phát tín hiệu Lệnh #{order_no} SELL."
+
+    return f"Chưa có tín hiệu mới | Giá: {format_price(current_price)}"
+
+
+# ==================== LUỒNG CHẠY NỀN ====================
+def background_worker():
+    time.sleep(3)
+    setup_telegram_webhook()
+    while True:
+        try:
+            now_vn = datetime.now(VN_TZ)
+            today_str = now_vn.strftime("%Y-%m-%d")
+
+            # Báo cáo Telegram buổi trưa (mặc định 12:00 VN)
+            if TRUA_ENABLED and now_vn.hour == TRUA_HOUR and now_vn.minute >= TRUA_MINUTE:
+                if get_meta("last_trua_telegram_date") != today_str:
+                    set_meta("last_trua_telegram_date", today_str)
+                    send_trua_telegram(build_summary_report("BUỔI TRƯA", today_str))
+
+            # Thống kê thắng/thua cuối ngày (mặc định 22:30 VN)
+            if now_vn.hour == DAILY_SUMMARY_HOUR and now_vn.minute >= DAILY_SUMMARY_MINUTE:
+                if get_meta("last_daily_summary_date") != today_str:
+                    set_meta("last_daily_summary_date", today_str)
+                    send_telegram(build_summary_report("CUỐI NGÀY", today_str))
+
+            weekday = now_vn.weekday()
+            if weekday == 5 and now_vn.hour >= 5:
+                time.sleep(300)
+                continue
+            if weekday == 6:
+                time.sleep(300)
+                continue
+
+            process_market_cycle()
+        except Exception as e:
+            print("Lỗi vòng lặp quét:", e)
+        time.sleep(SCAN_INTERVAL)
+
+
+# ==================== FLASK ROUTES & LỆNH TELEGRAM ====================
+@app.route("/", methods=["GET"])
+def health():
+    return jsonify({"status": "running", "bot": "Cậu Tư Rong XAUUSD Signal Bot"}), 200
+
+
+@app.route("/set_webhook", methods=["GET"])
+def manual_set_webhook():
+    base_url = request.url_root.replace("http://", "https://").rstrip("/")
+    webhook_url = f"{base_url}/telegram"
+    api_url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/setWebhook"
+    r = requests.post(api_url, json={"url": webhook_url}, timeout=12)
+    return jsonify({"webhook_url": webhook_url, "telegram_response": r.json()}), 200
+
+
+@app.route("/telegram", methods=["POST"])
+def telegram_webhook():
+    update = request.get_json(silent=True) or {}
+    msg = update.get("message") or {}
+    text = (msg.get("text") or "").strip().lower()
+    chat_id = str((msg.get("chat") or {}).get("id") or TELEGRAM_CHAT_ID)
+
+    if text in ["/start", "/help"]:
+        send_telegram(
+            "🤖 <b>BOT TÍN HIỆU VÀNG XAUUSD (5m) — CẬU TƯ RONG</b>\n"
+            "• <code>/status</code> — Xem lệnh đang chạy & các mốc TP/SL\n"
+            "• <code>/trua</code> — Xem thống kê thắng/thua buổi trưa\n"
+            "• <code>/daily</code> — Xem thống kê thắng/thua cuối ngày\n"
+            "• <code>/check</code> — Quét giá & tín hiệu ngay lập tức\n"
+            "• <code>/reset</code> — Đóng lệnh hiện tại để canh lệnh mới",
+            chat_id,
+        )
+    elif text == "/status":
+        trade = get_active_trade()
+        if not trade:
+            send_telegram("⏳ Hiện chưa có lệnh nào đang mở. Bot vẫn đang quét nến 5m tự động.", chat_id)
+        else:
+            be_txt = " (Đã dời BE)" if trade["be_moved"] else ""
+            send_telegram(
+                f"📊 <b>LỆNH #{trade['order_no']} ĐANG THEO DÕI — {trade['side']} XAUUSD</b>\n"
+                f"• Mở lúc: {trade['opened_at']}\n"
+                f"• Entry: <code>{format_price(trade['entry'])}</code>\n"
+                f"• SL: <code>{format_price(trade['sl'])}</code>{be_txt}\n"
+                f"• TP1: <code>{format_price(trade['tp1'])}</code> {'✅' if trade['tp1_hit'] else '⏳'}\n"
+                f"• TP2: <code>{format_price(trade['tp2'])}</code> {'✅' if trade['tp2_hit'] else '⏳'}\n"
+                f"• TP3: <code>{format_price(trade['tp3'])}</code> {'✅' if trade['tp3_hit'] else '⏳'}",
+                chat_id,
+            )
+    elif text == "/trua":
+        send_trua_telegram(build_summary_report("BUỔI TRƯA"))
+    elif text == "/daily":
+        send_telegram(build_summary_report("CUỐI NGÀY"), chat_id)
+    elif text == "/check":
+        res = process_market_cycle()
+        send_telegram(f"🔄 Đã kiểm tra xong: {res}", chat_id)
+    elif text == "/reset":
+        update_trade_fields(status="CLOSED")
+        send_telegram("🧹 Đã xóa trạng thái lệnh cũ. Bot sẽ báo ngay khi xuất hiện tín hiệu mới.", chat_id)
+
+    return jsonify({"ok": True}), 200
+
+
+init_db()
+threading.Thread(target=background_worker, daemon=True).start()
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host="0.0.0.0", port=port)
