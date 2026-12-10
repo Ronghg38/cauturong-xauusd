@@ -1,875 +1,751 @@
-import os
-import time
-import sqlite3
-import threading
+import hmac
 import logging
-from datetime import datetime, timezone, timedelta
+import math
+import os
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from contextlib import closing, contextmanager
+from datetime import datetime, timedelta, timezone
 from functools import wraps
+from urllib.parse import quote
 
 import pandas as pd
 import requests
 from flask import Flask, jsonify, request
 
+
 # ============================================================
-# XAUUSD 5M TELEGRAM SIGNAL BOT
-# Strategy: MA19 / MA59 + ATR14 + Swing10
+# CONFIG
 # ============================================================
 
-app = Flask(__name__)
-
-# -------------------- CONFIG --------------------
 def load_env_file(path=".env"):
-    """Load KEY=VALUE settings without requiring python-dotenv."""
+    """Đọc .env; ưu tiên biến môi trường đã đặt trên nền tảng deploy."""
     try:
-        with open(path, "r", encoding="utf-8") as file:
+        with open(path, encoding="utf-8") as file:
             for raw_line in file:
                 line = raw_line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip().strip('"').strip("'")
+
+                key, value = (part.strip() for part in line.split("=", 1))
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+
                 if key:
                     os.environ.setdefault(key, value)
     except FileNotFoundError:
         pass
 
+
+def env_flag(name, default="0"):
+    return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def env_int(name, default, minimum, maximum):
+    value = int(os.getenv(name, str(default)))
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} phải nằm trong khoảng {minimum}–{maximum}.")
+    return value
+
+
 load_env_file()
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
-
-# Optional key protecting manual/API endpoints. Set a long random value.
 API_KEY = os.getenv("API_KEY", "").strip()
 
 GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0.0"))
+GOLD_OFFSET = float(os.getenv("GOLD_OFFSET", "0"))
+if not GOLD_SYMBOL or not math.isfinite(GOLD_OFFSET):
+    raise ValueError("GOLD_SYMBOL hoặc GOLD_OFFSET không hợp lệ.")
 
-DB_PATH = os.getenv("DB_PATH", "signal_bot.db")
-POLL_SECONDS = max(15, int(os.getenv("POLL_SECONDS", "60")))
-REQUEST_TIMEOUT = int(os.getenv("REQUEST_TIMEOUT", "15"))
+# Dùng DB mới để không ghi đè schema hoặc lịch sử của bot cũ.
+DB_PATH = os.getenv("DB_PATH", "signal_bot_v2.db")
+POLL_SECONDS = env_int("POLL_SECONDS", 60, 15, 3600)
+REQUEST_TIMEOUT = env_int("REQUEST_TIMEOUT", 10, 2, 60)
+MAX_SIGNAL_AGE_MINUTES = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
+DAILY_SUMMARY_HOUR = env_int("DAILY_SUMMARY_HOUR", 21, 0, 23)
+DAILY_SUMMARY_MINUTE = env_int("DAILY_SUMMARY_MINUTE", 0, 0, 59)
 
-DAILY_SUMMARY_HOUR = int(os.getenv("DAILY_SUMMARY_HOUR", "21"))
-DAILY_SUMMARY_MINUTE = int(os.getenv("DAILY_SUMMARY_MINUTE", "0"))
-
-MA_SLOW_LEN = 59
-MA_FAST_LEN = 19
-ATR_LEN = 14
-SWING_LEN = 10
-
-SL_ATR_MULT = 1.8
-TP1_ATR_MULT = 1.2
-TP2_ATR_MULT = 2.4
-TP3_ATR_MULT = 3.6
-
-VN_TZ = timezone(timedelta(hours=7))
 UTC = timezone.utc
-
-db_lock = threading.RLock()
-cycle_lock = threading.Lock()
-worker_started = False
-worker_lock = threading.Lock()
+VN_TZ = timezone(timedelta(hours=7))
+BAR_DURATION = pd.Timedelta(minutes=5)
+CLOSE_GRACE = pd.Timedelta(seconds=10)
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s %(levelname)s %(message)s",
 )
-log = logging.getLogger("xau_bot")
+log = logging.getLogger("gold_signal_bot")
+
+app = Flask(__name__)
+cycle_lock = threading.Lock()
 
 
-# -------------------- TIME / DB HELPERS --------------------
 def now_vn():
     return datetime.now(VN_TZ)
 
 
-def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=20000")
-    return conn
-
-
-def init_db():
-    with db_lock:
-        conn = db_connect()
-        conn.executescript("""
-        CREATE TABLE IF NOT EXISTS active_trade (
-            id INTEGER PRIMARY KEY CHECK (id = 1),
-            order_no INTEGER DEFAULT 1,
-            trade_date TEXT,
-            status TEXT,
-            side TEXT,
-            entry REAL,
-            sl REAL,
-            initial_sl REAL,
-            tp1 REAL,
-            tp2 REAL,
-            tp3 REAL,
-            tp1_hit INTEGER DEFAULT 0,
-            tp2_hit INTEGER DEFAULT 0,
-            tp3_hit INTEGER DEFAULT 0,
-            be_moved INTEGER DEFAULT 0,
-            bar_time TEXT,
-            opened_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS trade_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_no INTEGER DEFAULT 1,
-            trade_date TEXT,
-            side TEXT,
-            entry REAL,
-            exit_price REAL,
-            outcome TEXT,
-            points REAL,
-            tp1_hit INTEGER DEFAULT 0,
-            tp2_hit INTEGER DEFAULT 0,
-            tp3_hit INTEGER DEFAULT 0,
-            closed_at TEXT
-        );
-
-        CREATE TABLE IF NOT EXISTS meta_state (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        );
-        """)
-        conn.commit()
-        conn.close()
-
-
-def get_meta(key, default=""):
-    with db_lock:
-        conn = db_connect()
-        row = conn.execute(
-            "SELECT value FROM meta_state WHERE key = ?", (key,)
-        ).fetchone()
-        conn.close()
-        return row["value"] if row else default
-
-
-def set_meta(key, value):
-    with db_lock:
-        conn = db_connect()
-        conn.execute(
-            """INSERT INTO meta_state(key, value) VALUES(?, ?)
-               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
-            (key, str(value)),
-        )
-        conn.commit()
-        conn.close()
-
-
-def get_active_trade():
-    with db_lock:
-        conn = db_connect()
-        row = conn.execute(
-            "SELECT * FROM active_trade WHERE id=1 AND status='OPEN'"
-        ).fetchone()
-        conn.close()
-        return dict(row) if row else None
-
-
-def get_next_order_no(trade_date):
-    with db_lock:
-        conn = db_connect()
-        row = conn.execute(
-            "SELECT COALESCE(MAX(order_no), 0) AS n FROM trade_history WHERE trade_date=?",
-            (trade_date,),
-        ).fetchone()
-        max_history = int(row["n"] or 0)
-        active = conn.execute(
-            "SELECT order_no, trade_date, status FROM active_trade WHERE id=1"
-        ).fetchone()
-        max_active = 0
-        if active and active["trade_date"] == trade_date and active["status"] == "OPEN":
-            max_active = int(active["order_no"] or 0)
-        conn.close()
-        return max(max_history, max_active) + 1
-
-
-def save_new_trade(order_no, trade_date, side, entry, sl, tp1, tp2, tp3, bar_time):
-    opened_at = now_vn().strftime("%H:%M:%S %d/%m/%Y")
-    with db_lock:
-        conn = db_connect()
-        conn.execute("""
-            INSERT INTO active_trade (
-                id, order_no, trade_date, status, side, entry, sl, initial_sl,
-                tp1, tp2, tp3, tp1_hit, tp2_hit, tp3_hit, be_moved,
-                bar_time, opened_at
-            ) VALUES (1, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                order_no=excluded.order_no,
-                trade_date=excluded.trade_date,
-                status='OPEN',
-                side=excluded.side,
-                entry=excluded.entry,
-                sl=excluded.sl,
-                initial_sl=excluded.initial_sl,
-                tp1=excluded.tp1,
-                tp2=excluded.tp2,
-                tp3=excluded.tp3,
-                tp1_hit=0,
-                tp2_hit=0,
-                tp3_hit=0,
-                be_moved=0,
-                bar_time=excluded.bar_time,
-                opened_at=excluded.opened_at
-        """, (
-            order_no, trade_date, side, entry, sl, sl, tp1, tp2, tp3,
-            bar_time, opened_at
-        ))
-        conn.commit()
-        conn.close()
-
-
-def update_trade_fields(**kwargs):
-    allowed = {
-        "status", "sl", "tp1_hit", "tp2_hit", "tp3_hit", "be_moved"
-    }
-    if not kwargs:
-        return
-    if not set(kwargs).issubset(allowed):
-        raise ValueError("Có trường cập nhật giao dịch không hợp lệ.")
-    assignments = ", ".join(f"{name}=?" for name in kwargs)
-    with db_lock:
-        conn = db_connect()
-        conn.execute(
-            f"UPDATE active_trade SET {assignments} WHERE id=1",
-            tuple(kwargs.values()),
-        )
-        conn.commit()
-        conn.close()
-
-
-def record_closed_trade(trade, exit_price, outcome, tp3_hit_override=None):
-    closed = now_vn()
-    trade_date = trade.get("trade_date") or closed.strftime("%Y-%m-%d")
-    points_raw = (
-        float(exit_price) - float(trade["entry"])
-        if trade["side"] == "BUY"
-        else float(trade["entry"]) - float(exit_price)
-    )
-    points = 0.0 if outcome == "BE" else round(points_raw, 3)
-    tp3_hit = (
-        int(tp3_hit_override)
-        if tp3_hit_override is not None
-        else int(trade.get("tp3_hit") or 0)
-    )
-
-    with db_lock:
-        conn = db_connect()
-        conn.execute("""
-            INSERT INTO trade_history (
-                order_no, trade_date, side, entry, exit_price, outcome, points,
-                tp1_hit, tp2_hit, tp3_hit, closed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            int(trade.get("order_no") or 1),
-            trade_date,
-            trade["side"],
-            float(trade["entry"]),
-            float(exit_price),
-            outcome,
-            points,
-            int(trade.get("tp1_hit") or 0),
-            int(trade.get("tp2_hit") or 0),
-            tp3_hit,
-            closed.strftime("%H:%M:%S"),
-        ))
-        conn.commit()
-        conn.close()
-
-
-def format_price(value):
+def price(value):
     return f"{float(value):,.3f}"
 
 
-# -------------------- TELEGRAM --------------------
-_telegram_session = requests.Session()
-_telegram_session.headers.update({"User-Agent": "XAUUSD-Telegram-Bot/2.0"})
-
-def send_telegram(message, chat_id=None, bot_token=None):
-    """Send Telegram message with bounded retries for temporary network failures."""
-    token = (bot_token or TELEGRAM_BOT_TOKEN).strip()
-    target = (chat_id or TELEGRAM_CHAT_ID).strip()
-    if not token or not target:
-        log.error("Thiếu TELEGRAM_BOT_TOKEN hoặc TELEGRAM_CHAT_ID.")
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": target,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-
-    for attempt in range(1, TELEGRAM_RETRIES + 1):
-        try:
-            response = _telegram_session.post(
-                url, json=payload, timeout=(10, REQUEST_TIMEOUT)
-            )
-            if response.status_code == 429:
-                try:
-                    wait_seconds = int(
-                        response.json().get("parameters", {}).get("retry_after", 5)
-                    )
-                except Exception:
-                    wait_seconds = 5
-                wait_seconds = min(max(wait_seconds, 1), 60)
-                log.warning("Telegram giới hạn tốc độ; đợi %s giây.", wait_seconds)
-                if attempt < TELEGRAM_RETRIES:
-                    time.sleep(wait_seconds)
-                    continue
-
-            response.raise_for_status()
-            body = response.json()
-            if body.get("ok"):
-                return True
-
-            log.error("Telegram trả lỗi: %s", str(body)[:500])
-        except requests.RequestException as exc:
-            log.warning(
-                "Gửi Telegram lần %s/%s thất bại: %s",
-                attempt, TELEGRAM_RETRIES, exc
-            )
-        except (ValueError, TypeError) as exc:
-            log.warning("Phản hồi Telegram không hợp lệ: %s", exc)
-
-        if attempt < TELEGRAM_RETRIES:
-            time.sleep(min(2 ** (attempt - 1), 12))
-
-    log.error("Đã thử gửi Telegram %s lần nhưng vẫn thất bại.", TELEGRAM_RETRIES)
-    return False
+def telegram_configured():
+    return bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
 
 
-def build_summary_report(title_label="21:00", target_date=None):
-    date_str = target_date or now_vn().strftime("%Y-%m-%d")
-    display_date = datetime.strptime(date_str, "%Y-%m-%d").strftime("%d/%m/%Y")
+# ============================================================
+# SQLITE
+# ============================================================
 
-    with db_lock:
-        conn = db_connect()
-        rows = conn.execute(
-            """SELECT * FROM trade_history
-               WHERE trade_date=?
-               ORDER BY order_no ASC, id ASC""",
-            (date_str,),
-        ).fetchall()
-        conn.close()
-    rows = [dict(row) for row in rows]
-    active = get_active_trade()
+@contextmanager
+def database(write=False):
+    with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=10000")
 
-    if not rows:
-        active_line = (
-            f"\n• Lệnh đang mở: <b>#{active['order_no']} {active['side']}</b>"
-            f" @ <code>{format_price(active['entry'])}</code>"
-            if active else "\n• Lệnh đang mở: Không có"
-        )
-        return (
-            f"📒 <b>THỐNG KÊ {title_label} — {display_date}</b>\n"
-            f"━━━━━━━━━━━━━━━━━━\n"
-            f"Chưa có lệnh nào đóng trong ngày.{active_line}"
-        )
+        with conn:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
 
-    wins = sum(r["outcome"] == "WIN" for r in rows)
-    losses = sum(r["outcome"] == "LOSS" for r in rows)
-    bes = sum(r["outcome"] == "BE" for r in rows)
-    total = len(rows)
-    win_rate = wins / total * 100
-    total_points = sum(float(r["points"] or 0) for r in rows)
-    sign = "+" if total_points > 0 else ""
 
-    details = []
-    for row in rows:
-        outcome = row["outcome"]
-        badge = "🟢 THẮNG" if outcome == "WIN" else (
-            "🔴 THUA" if outcome == "LOSS" else "⚪ HÒA BE"
-        )
-        reached = [
-            name for name, flag in (
-                ("TP1", row["tp1_hit"]),
-                ("TP2", row["tp2_hit"]),
-                ("TP3", row["tp3_hit"]),
-            ) if flag
-        ]
-        tp_text = f" [{', '.join(reached)}]" if reached else ""
-        points = float(row["points"] or 0)
-        points_text = f"{points:+.3f}"
-        details.append(
-            f"<b>Lệnh #{row['order_no']}</b> | {row['side']} "
-            f"({row['closed_at']}) — {badge}{tp_text}: "
-            f"<code>{points_text}</code> giá"
-        )
+def init_db():
+    with database() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS trades (
+            id INTEGER PRIMARY KEY,
+            trade_date TEXT NOT NULL,
+            order_no INTEGER NOT NULL,
+            symbol TEXT NOT NULL,
+            price_offset REAL NOT NULL,
+            side TEXT NOT NULL CHECK (side IN ('BUY', 'SELL')),
+            status TEXT NOT NULL DEFAULT 'OPEN'
+                CHECK (status IN ('OPEN', 'CLOSED')),
+            entry REAL NOT NULL,
+            initial_sl REAL NOT NULL,
+            sl REAL NOT NULL,
+            tp1 REAL NOT NULL,
+            tp2 REAL NOT NULL,
+            tp3 REAL NOT NULL,
+            tp1_hit INTEGER NOT NULL DEFAULT 0,
+            tp2_hit INTEGER NOT NULL DEFAULT 0,
+            tp3_hit INTEGER NOT NULL DEFAULT 0,
+            be_moved INTEGER NOT NULL DEFAULT 0,
+            bar_time TEXT NOT NULL,
+            last_checked_bar TEXT NOT NULL,
+            opened_at TEXT NOT NULL,
+            closed_at TEXT,
+            exit_price REAL,
+            outcome TEXT,
+            points REAL,
+            UNIQUE (trade_date, order_no)
+        );
 
-    active_line = (
-        f"\n• Đang chạy: <b>#{active['order_no']} {active['side']}</b>"
-        f" @ <code>{format_price(active['entry'])}</code>"
-        if active else ""
-    )
-    return (
-        f"📒 <b>BẢNG THỐNG KÊ THẮNG / THUA ({title_label})</b>\n"
-        f"📅 Ngày: <b>{display_date}</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"• Tổng lệnh đã chốt: <b>{total}</b>\n"
-        f"• Thắng: <b>{wins}</b> | Thua: <b>{losses}</b> | Hòa: <b>{bes}</b>\n"
-        f"• Tỷ lệ thắng: <b>{win_rate:.1f}%</b>\n"
-        f"• Tổng biên độ giá: <code>{sign}{total_points:.3f}</code>"
-        f"{active_line}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<b>Chi tiết:</b>\n" + "\n".join(details)
+        CREATE UNIQUE INDEX IF NOT EXISTS one_open_trade
+            ON trades(status) WHERE status = 'OPEN';
+
+        CREATE INDEX IF NOT EXISTS trades_closed_at
+            ON trades(closed_at);
+
+        CREATE TABLE IF NOT EXISTS meta_state (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS telegram_outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            message TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at INTEGER NOT NULL DEFAULT 0
+        );
+        """)
+
+
+def get_meta(conn, key):
+    row = conn.execute(
+        "SELECT value FROM meta_state WHERE key = ?", (key,)
+    ).fetchone()
+    return row["value"] if row else None
+
+
+def set_meta(conn, key, value):
+    conn.execute(
+        """INSERT INTO meta_state(key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+        (key, str(value)),
     )
 
 
-def check_daily_summary_if_due():
-    now = now_vn()
-    if (now.hour, now.minute) < (DAILY_SUMMARY_HOUR, DAILY_SUMMARY_MINUTE):
-        return
-    today = now.strftime("%Y-%m-%d")
-    if get_meta("last_daily_summary_date") == today:
-        return
-    # Only mark as sent after Telegram confirms success.
-    if send_telegram(build_summary_report(
-        f"{DAILY_SUMMARY_HOUR:02d}:{DAILY_SUMMARY_MINUTE:02d}", today
-    )):
-        set_meta("last_daily_summary_date", today)
+def get_active_trade(conn):
+    row = conn.execute(
+        "SELECT * FROM trades WHERE status = 'OPEN' LIMIT 1"
+    ).fetchone()
+    return dict(row) if row else None
 
 
-# -------------------- MARKET DATA / INDICATORS --------------------
-def fetch_xau_5m():
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": "Mozilla/5.0 (compatible; XAUUSDSignalBot/1.0)",
-        "Accept": "application/json,text/plain,*/*",
-    })
+def enqueue(conn, message):
+    conn.execute(
+        "INSERT INTO telegram_outbox(message) VALUES (?)",
+        (message,),
+    )
 
-    symbols = []
-    for symbol in (GOLD_SYMBOL, "XAUUSD=X", "GC=F"):
-        if symbol and symbol not in symbols:
-            symbols.append(symbol)
 
-    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
-        for symbol in symbols:
-            url = (
-                f"https://{host}/v8/finance/chart/{symbol}"
-                "?range=5d&interval=5m&events=div%2Csplits"
-            )
+# ============================================================
+# TELEGRAM
+# ============================================================
+
+def telegram_attempt(message):
+    """Trả về (gửi thành công, số giây chờ tối thiểu, lý do lỗi)."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+
+    try:
+        response = requests.post(
+            url,
+            json={"chat_id": TELEGRAM_CHAT_ID, "text": message},
+            timeout=(5, REQUEST_TIMEOUT),
+            allow_redirects=False,
+        )
+
+        if response.status_code == 200 and response.json().get("ok") is True:
+            return True, 0, ""
+
+        if response.status_code == 429:
             try:
-                response = session.get(url, timeout=REQUEST_TIMEOUT)
-                response.raise_for_status()
-                data = response.json()
-                result_list = (data.get("chart") or {}).get("result") or []
-                if not result_list:
-                    continue
-                result = result_list[0]
-                timestamps = result.get("timestamp") or []
-                quote_list = (
-                    (result.get("indicators") or {}).get("quote") or []
+                delay = int(response.json()["parameters"]["retry_after"])
+            except (ValueError, KeyError, TypeError):
+                delay = 30
+            return False, max(1, delay), "HTTP 429"
+
+        if 400 <= response.status_code < 500:
+            return False, 300, f"HTTP {response.status_code}"
+
+        return False, 0, f"HTTP {response.status_code}"
+
+    except (requests.RequestException, ValueError, AttributeError) as exc:
+        # Không log nội dung exception vì có thể chứa URL kèm token.
+        return False, 0, type(exc).__name__
+
+
+def flush_outbox(limit=6):
+    """Gửi theo thứ tự. Tin lỗi được giữ trong DB để thử lại sau."""
+    if not telegram_configured():
+        return 0
+
+    sent = 0
+
+    for _ in range(limit):
+        with database() as conn:
+            row = conn.execute(
+                "SELECT * FROM telegram_outbox ORDER BY id LIMIT 1"
+            ).fetchone()
+
+        if row is None or row["next_attempt_at"] > int(time.time()):
+            break
+
+        ok, retry_after, reason = telegram_attempt(row["message"])
+
+        with database(write=True) as conn:
+            if ok:
+                conn.execute(
+                    "DELETE FROM telegram_outbox WHERE id = ?", (row["id"],)
                 )
-                if not timestamps or not quote_list:
-                    continue
-                quote = quote_list[0]
-                frame = pd.DataFrame({
-                    "Open": quote.get("open"),
-                    "High": quote.get("high"),
-                    "Low": quote.get("low"),
-                    "Close": quote.get("close"),
-                }, index=pd.to_datetime(timestamps, unit="s", utc=True).tz_convert(VN_TZ))
-                frame = frame.dropna().sort_index()
-                if len(frame) < 80:
-                    continue
+            else:
+                attempts = row["attempts"] + 1
+                backoff = min(900, 15 * 2 ** min(attempts - 1, 6))
+                retry_at = int(time.time()) + max(backoff, retry_after)
 
-                for column in ("Open", "High", "Low", "Close"):
-                    frame[column] = frame[column].astype(float) + GOLD_OFFSET
-
-                frame["ma59"] = frame["Close"].rolling(MA_SLOW_LEN).mean()
-                frame["ma19"] = frame["Close"].rolling(MA_FAST_LEN).mean()
-
-                previous_close = frame["Close"].shift(1)
-                true_range = pd.concat([
-                    frame["High"] - frame["Low"],
-                    (frame["High"] - previous_close).abs(),
-                    (frame["Low"] - previous_close).abs(),
-                ], axis=1).max(axis=1)
-                frame["atr"] = true_range.ewm(
-                    alpha=1 / ATR_LEN, adjust=False, min_periods=ATR_LEN
-                ).mean()
-
-                frame["swing_high"] = (
-                    frame["High"].rolling(SWING_LEN).max().shift(1)
+                conn.execute(
+                    """UPDATE telegram_outbox
+                       SET attempts = ?, next_attempt_at = ?
+                       WHERE id = ?""",
+                    (attempts, retry_at, row["id"]),
                 )
-                frame["swing_low"] = (
-                    frame["Low"].rolling(SWING_LEN).min().shift(1)
-                )
-                frame.attrs["symbol_used"] = symbol
-                return frame
-            except Exception as exc:
-                log.warning("Lỗi tải %s từ %s: %s", symbol, host, exc)
+
+        if not ok:
+            log.warning("Chưa gửi được tin #%s (%s); sẽ thử lại.",
+                        row["id"], reason)
+            break
+
+        sent += 1
+
+    return sent
+
+
+# ============================================================
+# DỮ LIỆU NẾN VÀ CHỈ BÁO
+# ============================================================
+
+def fetch_closed_bars():
+    columns = ("Open", "High", "Low", "Close")
+    symbol = quote(GOLD_SYMBOL, safe="")
+
+    # Có thể đổi host nếu một host lỗi, nhưng không tự đổi mã giá.
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            response = requests.get(
+                f"https://{host}/v8/finance/chart/{symbol}",
+                params={"range": "5d", "interval": "5m"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=(5, REQUEST_TIMEOUT),
+            )
+            response.raise_for_status()
+            result = response.json()["chart"]["result"][0]
+
+            timestamps = result["timestamp"]
+            values = result["indicators"]["quote"][0]
+            if not timestamps:
+                continue
+
+            frame = pd.DataFrame(
+                {name: values[name.lower()] for name in columns},
+                index=pd.to_datetime(timestamps, unit="s", utc=True),
+            )
+            for name in columns:
+                frame[name] = pd.to_numeric(frame[name], errors="coerce")
+
+            frame = frame.replace([float("inf"), float("-inf")], float("nan"))
+            frame = frame.dropna().sort_index()
+            frame = frame.loc[~frame.index.duplicated(keep="last")]
+
+            valid = (
+                (frame["High"] >= frame[["Open", "Close"]].max(axis=1))
+                & (frame["Low"] <= frame[["Open", "Close"]].min(axis=1))
+            )
+            cutoff = pd.Timestamp.now(tz=UTC) - BAR_DURATION - CLOSE_GRACE
+            frame = frame.loc[valid & (frame.index <= cutoff)].copy()
+            if frame.empty:
+                continue
+
+            for name in columns:
+                frame[name] += GOLD_OFFSET
+
+            return frame
+
+        except (requests.RequestException, KeyError, IndexError,
+                TypeError, ValueError, AttributeError) as exc:
+            log.warning("Không đọc được dữ liệu %s từ %s (%s).",
+                        GOLD_SYMBOL, host, type(exc).__name__)
 
     return pd.DataFrame()
 
 
-# -------------------- STRATEGY --------------------
 def make_signal(frame):
-    """
-    Entry rule used in this completed version:
-    BUY  : MA19 > MA59, candle close > MA19 and breaks prior Swing10 high.
-    SELL : MA19 < MA59, candle close < MA19 and breaks prior Swing10 low.
-
-    This is a rule-based example based on the parameters supplied.
-    It does not guarantee profitable trades.
-    """
-    if frame is None or len(frame) < 80:
+    if len(frame) < 80:
         return None
 
-    # Yahoo's last candle may still be forming. Use the prior completed candle.
-    bar = frame.iloc[-2]
-    if pd.isna(bar["ma19"]) or pd.isna(bar["ma59"]) or pd.isna(bar["atr"]):
-        return None
-    if pd.isna(bar["swing_high"]) or pd.isna(bar["swing_low"]):
+    close = frame["Close"]
+    previous_close = close.shift(1)
+
+    ma19 = close.rolling(19).mean().iloc[-1]
+    ma59 = close.rolling(59).mean().iloc[-1]
+
+    true_range = pd.concat(
+        [
+            frame["High"] - frame["Low"],
+            (frame["High"] - previous_close).abs(),
+            (frame["Low"] - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr = true_range.ewm(
+        alpha=1 / 14, adjust=False, min_periods=14
+    ).mean().iloc[-1]
+
+    # shift(1): Swing10 chỉ lấy 10 nến trước nến tín hiệu.
+    swing_high = frame["High"].rolling(10).max().shift(1).iloc[-1]
+    swing_low = frame["Low"].rolling(10).min().shift(1).iloc[-1]
+    entry = float(close.iloc[-1])
+
+    if not all(math.isfinite(v) for v in (entry, ma19, ma59, atr,
+                                          swing_high, swing_low)) or atr <= 0:
         return None
 
-    close = float(bar["Close"])
-    ma_fast = float(bar["ma19"])
-    ma_slow = float(bar["ma59"])
-    atr = float(bar["atr"])
-    swing_high = float(bar["swing_high"])
-    swing_low = float(bar["swing_low"])
-
-    if atr <= 0:
-        return None
-
-    if ma_fast > ma_slow and close > ma_fast and close > swing_high:
-        side = "BUY"
-        # Keep SL beyond both the ATR stop and the recent swing low.
-        sl = min(close - SL_ATR_MULT * atr, swing_low)
-        tp1 = close + TP1_ATR_MULT * atr
-        tp2 = close + TP2_ATR_MULT * atr
-        tp3 = close + TP3_ATR_MULT * atr
-    elif ma_fast < ma_slow and close < ma_fast and close < swing_low:
-        side = "SELL"
-        sl = max(close + SL_ATR_MULT * atr, swing_high)
-        tp1 = close - TP1_ATR_MULT * atr
-        tp2 = close - TP2_ATR_MULT * atr
-        tp3 = close - TP3_ATR_MULT * atr
+    if ma19 > ma59 and entry > ma19 and entry > swing_high:
+        side, direction = "BUY", 1
+        sl = min(entry - 1.8 * atr, swing_low)
+    elif ma19 < ma59 and entry < ma19 and entry < swing_low:
+        side, direction = "SELL", -1
+        sl = max(entry + 1.8 * atr, swing_high)
     else:
         return None
 
     return {
+        "bar_time": frame.index[-1].isoformat(),
         "side": side,
-        "entry": close,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "tp3": tp3,
-        "atr": atr,
-        "bar_time": str(bar.name),
-        "ma19": ma_fast,
-        "ma59": ma_slow,
-        "swing_high": swing_high,
-        "swing_low": swing_low,
+        "entry": entry,
+        "sl": float(sl),
+        "tp1": float(entry + direction * 1.2 * atr),
+        "tp2": float(entry + direction * 2.4 * atr),
+        "tp3": float(entry + direction * 3.6 * atr),
+        "ma19": float(ma19),
+        "ma59": float(ma59),
+        "atr": float(atr),
     }
 
 
-def signal_message(order_no, signal):
-    side = signal["side"]
-    emoji = "🟢" if side == "BUY" else "🔴"
-    return (
-        f"{emoji} <b>TÍN HIỆU {side} — XAUUSD 5M</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"• Lệnh: <b>#{order_no}</b>\n"
-        f"• Entry tham chiếu: <code>{format_price(signal['entry'])}</code>\n"
-        f"• Stop Loss: <code>{format_price(signal['sl'])}</code>\n"
-        f"• TP1: <code>{format_price(signal['tp1'])}</code>\n"
-        f"• TP2: <code>{format_price(signal['tp2'])}</code>\n"
-        f"• TP3: <code>{format_price(signal['tp3'])}</code>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"• MA19: <code>{format_price(signal['ma19'])}</code>\n"
-        f"• MA59: <code>{format_price(signal['ma59'])}</code>\n"
-        f"• ATR14: <code>{format_price(signal['atr'])}</code>\n"
-        f"• Thời gian nến: <code>{signal['bar_time']}</code>\n"
-        f"⚠️ Tín hiệu tham khảo, cần xác nhận spread và khớp lệnh thực tế."
+# ============================================================
+# MỞ VÀ THEO DÕI LỆNH MÔ PHỎNG
+# ============================================================
+
+def open_signal(conn, signal):
+    key = f"last_signal_bar:{GOLD_SYMBOL}"
+    previous = get_meta(conn, key)
+    if previous and pd.Timestamp(signal["bar_time"]) <= pd.Timestamp(previous):
+        return "Nến tín hiệu đã được xử lý."
+
+    opened = now_vn()
+    day = opened.date().isoformat()
+    number = conn.execute(
+        """SELECT COALESCE(MAX(order_no), 0) + 1
+           FROM trades WHERE trade_date = ?""",
+        (day,),
+    ).fetchone()[0]
+
+    conn.execute(
+        """INSERT INTO trades (
+               trade_date, order_no, symbol, price_offset, side,
+               entry, initial_sl, sl, tp1, tp2, tp3,
+               bar_time, last_checked_bar, opened_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            day, number, GOLD_SYMBOL, GOLD_OFFSET, signal["side"],
+            signal["entry"], signal["sl"], signal["sl"],
+            signal["tp1"], signal["tp2"], signal["tp3"],
+            signal["bar_time"], signal["bar_time"], opened.isoformat(),
+        ),
     )
+    set_meta(conn, key, signal["bar_time"])
 
-
-# -------------------- TRADE MONITOR --------------------
-def close_trade(trade, exit_price, outcome, reason, tp3_hit_override=None):
-    record_closed_trade(
-        trade, exit_price, outcome, tp3_hit_override=tp3_hit_override
+    close_time = (pd.Timestamp(signal["bar_time"]) + BAR_DURATION).tz_convert(VN_TZ)
+    enqueue(
+        conn,
+        f"🔔 TÍN HIỆU {signal['side']} — {GOLD_SYMBOL} 5M\n"
+        f"Lệnh #{number} | {day}\n"
+        f"Entry tham chiếu: {price(signal['entry'])}\n"
+        f"SL: {price(signal['sl'])}\n"
+        f"TP1: {price(signal['tp1'])} | TP2: {price(signal['tp2'])}\n"
+        f"TP3: {price(signal['tp3'])}\n"
+        f"MA19: {price(signal['ma19'])} | MA59: {price(signal['ma59'])}\n"
+        f"ATR14: {price(signal['atr'])}\n"
+        f"Nến đóng: {close_time:%H:%M %d/%m/%Y} (VN)\n"
+        "Tín hiệu tham khảo, không phải giá khớp thực tế.",
     )
-    update_trade_fields(status="CLOSED")
-    side = trade["side"]
-    send_telegram(
-        f"🏁 <b>ĐÓNG LỆNH #{trade['order_no']} — {side}</b>\n"
-        f"• Kết quả: <b>{outcome}</b>\n"
-        f"• Lý do: {reason}\n"
-        f"• Entry: <code>{format_price(trade['entry'])}</code>\n"
-        f"• Giá đóng: <code>{format_price(exit_price)}</code>\n"
-        f"• Biên độ: <code>{(float(exit_price)-float(trade['entry']))*(1 if side=='BUY' else -1):+.3f}</code>"
-    )
+    return f"Đã lưu lệnh #{number} {signal['side']} và xếp thông báo."
 
 
-def monitor_active_trade(frame):
-    trade = get_active_trade()
-    if not trade or frame is None or len(frame) < 3:
-        return "Không có lệnh đang mở."
+def monitor_active_trade(conn, trade, frame):
+    if trade["symbol"] != GOLD_SYMBOL or trade["price_offset"] != GOLD_OFFSET:
+        return "Đang có lệnh mở với mã hoặc offset khác; hãy khôi phục cấu hình cũ."
 
-    # Only inspect a fully closed candle. Do not use the currently forming candle.
-    bar = frame.iloc[-2]
-    bar_time = str(bar.name)
-    if bar_time == trade.get("bar_time"):
-        # A new trade is opened on this candle; don't count its pre-entry range.
-        return "Lệnh mới mở trên nến này; bắt đầu theo dõi từ nến kế tiếp."
+    cursor = pd.Timestamp(trade["last_checked_bar"])
+    if cursor not in frame.index:
+        return "Không tìm thấy nến theo dõi cuối; cần đối chiếu dữ liệu lệnh mở."
 
-    high = float(bar["High"])
-    low = float(bar["Low"])
-    close = float(bar["Close"])
-    entry = float(trade["entry"])
-    sl = float(trade["sl"])
-    tp1 = float(trade["tp1"])
-    tp2 = float(trade["tp2"])
-    tp3 = float(trade["tp3"])
-    order_no = int(trade["order_no"])
-    side = trade["side"]
+    pending = frame.loc[frame.index > cursor]
+    if pending.empty:
+        return "Chưa có nến đóng mới cho lệnh đang mở."
 
-    # Conservative candle rule: if SL and a target are both inside the same
-    # candle range, count SL first because OHLC data cannot reveal the path.
-    if side == "BUY":
-        if low <= sl:
+    number = trade["order_no"]
+    label = f"#{number} {trade['side']} ({trade['symbol']})"
+    direction = 1 if trade["side"] == "BUY" else -1
+
+    outcome = exit_price = closed_at = points = None
+
+    for bar_time, bar in pending.iterrows():
+        trade["last_checked_bar"] = bar_time.isoformat()
+
+        favorable = float(bar["High"] if direction == 1 else bar["Low"])
+        adverse = float(bar["Low"] if direction == 1 else bar["High"])
+
+        # Nếu OHLC chạm cả SL hiện hành và TP, ưu tiên SL.
+        if direction * (adverse - trade["sl"]) <= 0:
+            exit_price = trade["sl"]
             outcome = "BE" if trade["be_moved"] else "LOSS"
-            close_trade(trade, sl, outcome,
-                        "Chạm SL" if outcome == "LOSS" else "Chạm SL hòa vốn")
-            return f"Lệnh #{order_no} BUY đóng tại SL ({outcome})."
+            break
 
-        if not trade["tp1_hit"] and high >= tp1:
-            update_trade_fields(tp1_hit=1)
-            trade["tp1_hit"] = 1
-            send_telegram(
-                f"✅ <b>LỆNH #{order_no} — CHẠM TP1 (BUY)</b>\n"
-                f"• TP1: <code>{format_price(tp1)}</code>\n"
-                f"• Mục tiêu tiếp: TP2 <code>{format_price(tp2)}</code> | "
-                f"TP3 <code>{format_price(tp3)}</code>"
-            )
+        for level in ("tp1", "tp2", "tp3"):
+            flag = f"{level}_hit"
+            if trade[flag] or direction * (favorable - trade[level]) < 0:
+                continue
 
-        if not trade["tp2_hit"] and high >= tp2:
-            update_trade_fields(tp2_hit=1, sl=entry, be_moved=1)
-            trade["tp2_hit"] = 1
-            trade["sl"] = entry
-            trade["be_moved"] = 1
-            send_telegram(
-                f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE</b>\n"
-                f"• TP2: <code>{format_price(tp2)}</code>\n"
-                f"• SL mới: <code>{format_price(entry)}</code>\n"
-                f"• TP3: <code>{format_price(tp3)}</code>"
-            )
+            trade[flag] = 1
+            if level == "tp1":
+                enqueue(conn, f"✅ Lệnh {label}: chạm TP1 tại {price(trade[level])}.")
+            elif level == "tp2":
+                trade["sl"] = trade["entry"]
+                trade["be_moved"] = 1
+                enqueue(
+                    conn,
+                    f"🎯 Lệnh {label}: chạm TP2 tại {price(trade[level])}.\n"
+                    f"SL về {price(trade['entry'])} từ nến kế tiếp.",
+                )
+            else:
+                exit_price, outcome = trade[level], "WIN"
 
-        if not trade["tp3_hit"] and high >= tp3:
-            trade["tp3_hit"] = 1
-            close_trade(trade, tp3, "WIN", "Đạt mục tiêu TP3", 1)
-            return f"Lệnh #{order_no} BUY đạt TP3."
+        # Không kiểm tra lại SL mới bằng biên độ của chính nến TP2.
+        if outcome:
+            break
 
-    else:  # SELL
-        if high >= sl:
-            outcome = "BE" if trade["be_moved"] else "LOSS"
-            close_trade(trade, sl, outcome,
-                        "Chạm SL" if outcome == "LOSS" else "Chạm SL hòa vốn")
-            return f"Lệnh #{order_no} SELL đóng tại SL ({outcome})."
+    if outcome:
+        close_time = (bar_time + BAR_DURATION).tz_convert(VN_TZ)
+        closed_at = close_time.isoformat()
+        points = round(direction * (exit_price - trade["entry"]), 3)
+        enqueue(
+            conn,
+            f"🏁 ĐÓNG LỆNH {label}: {outcome}\n"
+            f"Entry: {price(trade['entry'])} | Giá đóng mô phỏng: {price(exit_price)}\n"
+            f"Biên độ: {points:+.3f} | Nến đóng: {close_time:%H:%M %d/%m/%Y} (VN)",
+        )
 
-        if not trade["tp1_hit"] and low <= tp1:
-            update_trade_fields(tp1_hit=1)
-            trade["tp1_hit"] = 1
-            send_telegram(
-                f"✅ <b>LỆNH #{order_no} — CHẠM TP1 (SELL)</b>\n"
-                f"• TP1: <code>{format_price(tp1)}</code>\n"
-                f"• Mục tiêu tiếp: TP2 <code>{format_price(tp2)}</code> | "
-                f"TP3 <code>{format_price(tp3)}</code>"
-            )
-
-        if not trade["tp2_hit"] and low <= tp2:
-            update_trade_fields(tp2_hit=1, sl=entry, be_moved=1)
-            trade["tp2_hit"] = 1
-            trade["sl"] = entry
-            trade["be_moved"] = 1
-            send_telegram(
-                f"🎯 <b>LỆNH #{order_no} — CHẠM TP2 & DỜI SL VỀ BE</b>\n"
-                f"• TP2: <code>{format_price(tp2)}</code>\n"
-                f"• SL mới: <code>{format_price(entry)}</code>\n"
-                f"• TP3: <code>{format_price(tp3)}</code>"
-            )
-
-        if not trade["tp3_hit"] and low <= tp3:
-            trade["tp3_hit"] = 1
-            close_trade(trade, tp3, "WIN", "Đạt mục tiêu TP3", 1)
-            return f"Lệnh #{order_no} SELL đạt TP3."
-
-    return f"Lệnh #{order_no} {side} vẫn đang chạy. Giá đóng nến: {format_price(close)}"
+    conn.execute(
+        """UPDATE trades
+           SET status = ?, sl = ?, tp1_hit = ?, tp2_hit = ?,
+               tp3_hit = ?, be_moved = ?, last_checked_bar = ?,
+               closed_at = ?, exit_price = ?, outcome = ?, points = ?
+           WHERE id = ?""",
+        (
+            "CLOSED" if outcome else "OPEN", trade["sl"],
+            trade["tp1_hit"], trade["tp2_hit"], trade["tp3_hit"],
+            trade["be_moved"], trade["last_checked_bar"],
+            closed_at, exit_price, outcome, points, trade["id"],
+        ),
+    )
+    return f"Lệnh {label}: {outcome or 'đang theo dõi'}."
 
 
-# -------------------- MAIN SCAN CYCLE --------------------
-def process_market_cycle():
-    if not cycle_lock.acquire(blocking=False):
-        return "Chu kỳ trước vẫn đang xử lý."
-    try:
-        check_daily_summary_if_due()
-        frame = fetch_xau_5m()
-        if frame is None or frame.empty or len(frame) < 80:
-            count = 0 if frame is None else len(frame)
-            return f"Chưa tải đủ dữ liệu nến 5m ({count}/80)."
+def scan_market():
+    frame = fetch_closed_bars()
+    if frame.empty:
+        return "Không lấy được nến 5 phút đã đóng."
 
-        # Always manage an existing trade before considering a new signal.
-        active = get_active_trade()
-        if active:
-            return monitor_active_trade(frame)
+    with database(write=True) as conn:
+        trade = get_active_trade(conn)
+        if trade:
+            return monitor_active_trade(conn, trade, frame)
+
+        if len(frame) < 80:
+            return f"Chưa đủ nến để tìm tín hiệu ({len(frame)}/80)."
+
+        latest_close = frame.index[-1] + BAR_DURATION
+        age = pd.Timestamp.now(tz=UTC) - latest_close
+        if age > pd.Timedelta(minutes=MAX_SIGNAL_AGE_MINUTES):
+            return "Nến mới nhất đã quá cũ; bỏ qua mở lệnh mới."
 
         signal = make_signal(frame)
         if not signal:
             return "Chưa có tín hiệu đủ điều kiện."
 
-        # Avoid repeated signal for the same completed candle, including after restart.
-        last_signal_bar = get_meta("last_signal_bar")
-        if signal["bar_time"] == last_signal_bar:
-            return "Đã xử lý tín hiệu của nến này."
+        return open_signal(conn, signal)
 
-        today = now_vn().strftime("%Y-%m-%d")
-        order_no = get_next_order_no(today)
 
-        # Save first, then notify. This avoids duplicate orders if Telegram is down.
-        save_new_trade(
-            order_no, today, signal["side"], signal["entry"], signal["sl"],
-            signal["tp1"], signal["tp2"], signal["tp3"], signal["bar_time"]
-        )
-        set_meta("last_signal_bar", signal["bar_time"])
-        sent = send_telegram(signal_message(order_no, signal))
-        if not sent:
-            log.error("Đã lưu lệnh #%s nhưng Telegram chưa gửi được thông báo.", order_no)
-            return f"Đã lưu lệnh #{order_no}, nhưng gửi Telegram thất bại."
-        return f"Đã tạo và gửi tín hiệu {signal['side']} lệnh #{order_no}."
+# ============================================================
+# THỐNG KÊ GIỜ VIỆT NAM
+# ============================================================
+
+def queue_daily_summary():
+    current = now_vn()
+    cutoff = current.replace(
+        hour=DAILY_SUMMARY_HOUR, minute=DAILY_SUMMARY_MINUTE,
+        second=0, microsecond=0,
+    )
+    if current < cutoff:
+        return
+
+    day = current.date().isoformat()
+    start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    with database(write=True) as conn:
+        if get_meta(conn, "last_daily_summary_date") == day:
+            return
+
+        rows = conn.execute(
+            """SELECT * FROM trades
+               WHERE closed_at >= ? AND closed_at <= ?
+               ORDER BY closed_at, id""",
+            (start.isoformat(), cutoff.isoformat()),
+        ).fetchall()
+
+        wins = sum(row["outcome"] == "WIN" for row in rows)
+        losses = sum(row["outcome"] == "LOSS" for row in rows)
+        breakevens = sum(row["outcome"] == "BE" for row in rows)
+        total = len(rows)
+        win_rate = 100 * wins / total if total else 0
+        points = sum(row["points"] for row in rows)
+
+        lines = [
+            f"📒 THỐNG KÊ ĐẾN {cutoff:%H:%M} — {current:%d/%m/%Y} (VN)",
+            f"Đóng: {total} | Thắng: {wins} | Thua: {losses} | Hòa: {breakevens}",
+            f"Tỷ lệ thắng: {win_rate:.1f}% | Biên độ mô phỏng: {points:+.3f}",
+        ]
+
+        if rows:
+            lines.append("Lệnh đóng gần nhất:")
+            for row in rows[-10:]:
+                closed_time = datetime.fromisoformat(row["closed_at"])
+                lines.append(
+                    f"• #{row['order_no']} {row['side']} {row['symbol']} "
+                    f"{closed_time:%H:%M} — {row['outcome']} ({row['points']:+.3f})"
+                )
+
+        active = get_active_trade(conn)
+        if active:
+            lines.append(
+                f"Đang mở lúc lập báo cáo: #{active['order_no']} "
+                f"{active['side']} {active['symbol']} @ {price(active['entry'])}"
+            )
+
+        enqueue(conn, "\n".join(lines))
+        # Chỉ xếp một báo cáo/ngày. Nếu gửi lỗi, tin vẫn nằm trong hàng đợi.
+        set_meta(conn, "last_daily_summary_date", day)
+
+
+# ============================================================
+# CHU KỲ QUÉT VÀ FLASK
+# ============================================================
+
+def process_market_cycle():
+    if not cycle_lock.acquire(blocking=False):
+        return {"ok": False, "result": "Chu kỳ trước vẫn đang chạy."}, 409
+
+    try:
+        if not telegram_configured():
+            return {"ok": False, "result": "Chưa cấu hình Telegram."}, 503
+
+        try:
+            result = scan_market()
+            error = False
+        except Exception:
+            log.exception("Lỗi quét thị trường.")
+            result = "Lỗi quét thị trường; kiểm tra log."
+            error = True
+
+        # Vẫn xử lý thống kê và tin đang chờ nếu nguồn nến gặp lỗi.
+        queue_daily_summary()
+        sent = flush_outbox()
+
+        return {
+            "ok": not error,
+            "result": result,
+            "telegram_sent_this_cycle": sent,
+        }, (500 if error else 200)
+
     except Exception:
-        log.exception("Lỗi process_market_cycle")
-        return "Có lỗi khi quét thị trường; xem log máy chủ."
+        log.exception("Lỗi chu kỳ bot.")
+        return {"ok": False, "result": "Lỗi chu kỳ bot; kiểm tra log."}, 500
+
     finally:
         cycle_lock.release()
 
 
-# -------------------- FLASK API --------------------
 def require_api_key(func):
     @wraps(func)
     def wrapper(*args, **kwargs):
         if not API_KEY:
-            return jsonify({
-                "ok": False,
-                "error": "API_KEY chưa được cấu hình; endpoint này đang bị khóa."
-            }), 503
+            return jsonify(ok=False, error="Chức năng này chưa được mở khóa."), 503
+
         supplied = request.headers.get("X-API-Key", "")
-        if supplied != API_KEY:
-            return jsonify({"ok": False, "error": "Unauthorized"}), 401
+        if not hmac.compare_digest(supplied.encode(), API_KEY.encode()):
+            return jsonify(ok=False, error="Không có quyền truy cập."), 401
+
         return func(*args, **kwargs)
+
     return wrapper
 
 
 @app.get("/")
 def home():
-    return jsonify({
-        "name": "XAUUSD 5m Telegram Signal Bot",
-        "status": "running",
-        "timezone": "Asia/Ho_Chi_Minh",
-        "routes": ["/health", "/status", "/run"],
-    })
+    return jsonify(
+        name="Gold 5m Telegram Signal Bot",
+        symbol=GOLD_SYMBOL,
+        timezone="Asia/Ho_Chi_Minh",
+        routes=["/health", "/status", "/run"],
+    )
 
 
 @app.get("/health")
 def health():
-    return jsonify({
-        "ok": True,
-        "time_vn": now_vn().isoformat(),
-        "telegram_configured": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
-        "symbol": GOLD_SYMBOL,
-    })
+    try:
+        with database() as conn:
+            conn.execute("SELECT 1 FROM trades LIMIT 1").fetchone()
+    except sqlite3.Error:
+        log.exception("Kiểm tra SQLite thất bại.")
+        return jsonify(ok=False, error="Không đọc được cơ sở dữ liệu."), 503
+
+    return jsonify(
+        ok=True,
+        time_vn=now_vn().isoformat(),
+        symbol=GOLD_SYMBOL,
+        telegram_configured=telegram_configured(),
+    )
 
 
 @app.get("/status")
 @require_api_key
 def status():
-    trade = get_active_trade()
-    return jsonify({
-        "ok": True,
-        "active_trade": trade,
-        "last_signal_bar": get_meta("last_signal_bar"),
-        "last_daily_summary_date": get_meta("last_daily_summary_date"),
-    })
+    with database() as conn:
+        return jsonify(
+            ok=True,
+            active_trade=get_active_trade(conn),
+            last_signal_bar=get_meta(conn, f"last_signal_bar:{GOLD_SYMBOL}"),
+            last_daily_summary_queued_date=get_meta(conn, "last_daily_summary_date"),
+            pending_telegram=conn.execute(
+                "SELECT COUNT(*) FROM telegram_outbox"
+            ).fetchone()[0],
+        )
 
 
 @app.post("/run")
 @require_api_key
 def run_now():
-    result = process_market_cycle()
-    return jsonify({"ok": True, "result": result})
+    body, status_code = process_market_cycle()
+    return jsonify(body), status_code
 
 
-# -------------------- BACKGROUND WORKER --------------------
-def enable_android_wake_lock():
-    """Ask Termux to keep the CPU awake; harmless outside Termux."""
-    if not ANDROID_KEEP_AWAKE:
+def enable_termux_wake_lock():
+    if not env_flag("ANDROID_KEEP_AWAKE"):
         return
+
+    executable = shutil.which("termux-wake-lock")
+    if not executable:
+        log.warning("Không tìm thấy termux-wake-lock.")
+        return
+
     try:
-        import shutil
-        import subprocess
-        if shutil.which("termux-wake-lock"):
-            subprocess.run(
-                ["termux-wake-lock"],
-                check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            log.info("Đã yêu cầu Termux giữ CPU thức.")
-        else:
-            log.info("Không thấy termux-wake-lock; bỏ qua (không chạy trong Termux?).")
-    except Exception:
-        log.exception("Không bật được Termux wake lock.")
+        subprocess.run([executable], check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("Không bật được Termux wake lock (%s).", type(exc).__name__)
+
 
 def background_worker():
-    log.info("Background worker started; interval=%s seconds.", POLL_SECONDS)
+    log.info("Bắt đầu quét %s mỗi %s giây.", GOLD_SYMBOL, POLL_SECONDS)
     while True:
         started = time.monotonic()
-        try:
-            result = process_market_cycle()
-            log.info("Market cycle: %s", result)
-        except Exception:
-            log.exception("Background worker error")
-        # Keep the configured polling interval even if a cycle takes time.
-        elapsed = time.monotonic() - started
-        time.sleep(max(1, POLL_SECONDS - elapsed))
+        result, _ = process_market_cycle()
+        log.info("%s | Telegram đã gửi: %s",
+                 result["result"], result.get("telegram_sent_this_cycle", 0))
+        time.sleep(max(1, POLL_SECONDS - (time.monotonic() - started)))
 
 
-def start_background_worker():
-    global worker_started
-    with worker_lock:
-        if worker_started:
-            return
-        worker_started = True
-        thread = threading.Thread(
-            target=background_worker,
-            name="xau-market-worker",
-            daemon=True,
-        )
-        thread.start()
-
-
-# Initialize database on import.
+# Gunicorn nạp bot:app tại đây. Chỉ chạy một tiến trình khi bật quét nền.
 init_db()
-enable_android_wake_lock()
 
-# Set RUN_BACKGROUND=0 if the platform uses multiple web workers or an external scheduler.
-if os.getenv("RUN_BACKGROUND", "1").strip().lower() in ("1", "true", "yes", "on"):
-    start_background_worker()
+if env_flag("RUN_BACKGROUND", "1"):
+    enable_termux_wake_lock()
+    threading.Thread(
+        target=background_worker,
+        name="gold-market-worker",
+        daemon=True,
+    ).start()
 
 
 if __name__ == "__main__":
-    # For a single-process deployment. Do not enable Flask's reloader because it
-    # can start the background worker twice.
     app.run(
-        host=os.getenv("HOST", "0.0.0.0"),
+        host=os.getenv("HOST", "127.0.0.1"),
         port=int(os.getenv("PORT", "5000")),
         debug=False,
         use_reloader=False,
