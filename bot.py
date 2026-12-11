@@ -355,84 +355,144 @@ def ema(series, length):
 
 
 def find_signal(frame):
-    # Một nến M15 chỉ dùng khi có đủ ba nến M5 thuộc cùng khoảng.
-    grouped = frame["Close"].resample("15min", label="left", closed="left")
-    m15 = grouped.last().loc[grouped.count().eq(3)]
-    if len(frame) < 180 or len(m15) < 50:
-        return None, f"Chưa đủ dữ liệu: {len(frame)}/180 nến M5, {len(m15)}/50 nến M15."
+    """Ưu tiên M5; xét thêm tín hiệu M15 khi vừa đóng một nến M15."""
+    if frame is None or len(frame) < 180:
+        count = 0 if frame is None else len(frame)
+        return None, f"Chưa đủ dữ liệu: {count}/180 nến M5."
 
-    latest_m5_close = frame.index[-1] + M5
-    if m15.index[-1] + M15 != latest_m5_close.floor("15min"):
-        return None, "Thiếu nến M15 gần nhất; không xét vào lệnh."
+    fast_m5 = flag("ENABLE_FAST_M5", "1")
+    use_m15_entry = flag("ENABLE_M15_ENTRY", "1")
+    latest_close = frame.index[-1] + M5
 
-    recent = frame.index[-9:]
-    if any(b - a != M5 for a, b in zip(recent[:-1], recent[1:])):
-        return None, "Các nến M5 gần nhất không liên tục; đợi đủ dữ liệu."
+    # Chỉ tạo nến M15 khi có đủ 3 nến M5 và nến M15 đã đóng.
+    groups = frame.resample("15min", label="left", closed="left")
+    m15 = groups.agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    })
+    complete = groups["Close"].count().eq(3)
+    m15 = m15.loc[complete & (m15.index + M15 <= latest_close)]
 
-    close, high, low = frame["Close"], frame["High"], frame["Low"]
-    wave = ema(close, 20)
-    fast, slow = float(ema(m15, 20).iloc[-1]), float(ema(m15, 50).iloc[-1])
-    trend_close = float(m15.iloc[-1])
-    previous_close = close.shift(1)
-    tr = pd.concat(
-        [high - low, (high - previous_close).abs(), (low - previous_close).abs()],
-        axis=1,
-    ).max(axis=1)
-    atr_series = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    atr = float(atr_series.iloc[-1])
-    entry = float(close.iloc[-1])
-    ema_now = float(wave.iloc[-1])
+    if len(m15) < 50:
+        return None, f"Chưa đủ dữ liệu: {len(m15)}/50 nến M15."
 
-    if not all(math.isfinite(x) for x in (fast, slow, trend_close, atr, entry, ema_now)) or atr <= 0:
-        return None, "Chỉ báo không hợp lệ."
+    m15_close_time = m15.index[-1] + M15
+    if m15_close_time != latest_close.floor("15min"):
+        return None, "Thiếu nến M15 gần nhất; chưa xét tín hiệu."
 
-    if trend_close > fast > slow:
-        direction = 1
-    elif trend_close < fast < slow:
-        direction = -1
+    close15 = m15["Close"]
+    price15 = float(close15.iloc[-1])
+    ema20_15 = float(ema(close15, 20).iloc[-1])
+    ema50_15 = float(ema(close15, 50).iloc[-1])
+
+    if price15 > ema20_15 > ema50_15:
+        sign, side, trend = 1, "BUY", "TĂNG"
+    elif price15 < ema20_15 < ema50_15:
+        sign, side, trend = -1, "SELL", "GIẢM"
     else:
-        return None, "M15 chưa đồng thuận xu hướng; chờ."
+        return None, "M15 chưa rõ xu hướng: giá và EMA20/EMA50 chưa đồng thuận."
 
-    trend = "TĂNG" if direction == 1 else "GIẢM"
-    gap = direction * (entry - ema_now)
-    if gap <= 0:
-        return None, f"M15 {trend}, nhưng giá M5 chưa đóng đúng phía EMA20."
-    if gap > 1.5 * atr:
-        return None, f"M15 {trend}, nhưng giá M5 đã xa EMA20; không đuổi giá."
+    def consecutive(bars, count, duration):
+        index = bars.index[-count:]
+        return len(index) == count and bool(
+            ((index[1:] - index[:-1]) == duration).all()
+        )
 
-    tolerance = 0.25 * atr_series
-    touched = (low <= wave + tolerance) & (high >= wave - tolerance)
-    near_wave = bool(touched.iloc[-4:-1].any())
-    prior_high, prior_low = float(high.iloc[-2]), float(low.iloc[-2])
-    zone_high, zone_low = float(high.iloc[-9:-1].max()), float(low.iloc[-9:-1].min())
+    def evaluate(bars, label, duration, zone_len, soft_confirmation):
+        close, high, low = bars["Close"], bars["High"], bars["Low"]
+        wave = ema(close, 20)
+        previous_close = close.shift(1)
+        true_range = pd.concat(
+            [
+                high - low,
+                (high - previous_close).abs(),
+                (low - previous_close).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        atr_series = true_range.ewm(
+            alpha=1 / 14, adjust=False, min_periods=14
+        ).mean()
 
-    if direction == 1:
-        pullback = near_wave and entry > prior_high
-        breakout = BREAKOUT and entry > zone_high
-        structure = float(low.iloc[-4:].min())
-    else:
-        pullback = near_wave and entry < prior_low
-        breakout = BREAKOUT and entry < zone_low
-        structure = float(high.iloc[-4:].max())
+        entry = float(close.iloc[-1])
+        opened = float(bars["Open"].iloc[-1])
+        atr = float(atr_series.iloc[-1])
+        ema_now = float(wave.iloc[-1])
 
-    if not pullback and not breakout:
-        return None, f"M15 {trend}; M5 chưa xác nhận hồi EMA20 hoặc phá vùng."
+        if not all(math.isfinite(x) for x in (entry, opened, atr, ema_now)) or atr <= 0:
+            return None, f"{label}: chỉ báo không hợp lệ."
 
-    # SL ngoài nhịp gần nhất, đệm 0,15 ATR. Bỏ qua nếu SL quá xa.
-    structure_stop = structure - direction * 0.15 * atr
-    risk = max(0.8 * atr, direction * (entry - structure_stop))
-    if risk > 2.0 * atr:
-        return None, f"M15 {trend}; điểm xác nhận có SL xa hơn 2 ATR, bỏ qua."
+        gap = sign * (entry - ema_now)
+        max_gap = 2.0 if soft_confirmation else 1.5
+        if gap <= 0:
+            return None, f"{label}: giá chưa đóng đúng phía EMA20."
+        if gap > max_gap * atr:
+            return None, f"{label}: giá đã xa EMA20, không đuổi giá."
 
-    return {
-        "side": "BUY" if direction == 1 else "SELL",
-        "entry": entry,
-        "sl": entry - direction * risk,
-        "tp1": entry + direction * risk,
-        "tp2": entry + direction * 2 * risk,
-        "tp3": entry + direction * 3 * risk,  # Giữ cột tương thích DB.
-        "setup": "HỒI EMA20" if pullback else "PHÁ VÙNG 8 NẾN",
-    }, ""
+        tolerance = 0.25 * atr_series
+        touched = (low <= wave + tolerance) & (high >= wave - tolerance)
+        prior_extreme = float(high.iloc[-2] if sign == 1 else low.iloc[-2])
+
+        # Điểm vào cũ: hồi trong 3 nến trước, rồi đóng vượt nến liền trước.
+        pullback = consecutive(bars, 4, duration) and (
+            bool(touched.iloc[-4:-1].any())
+            and sign * (entry - prior_extreme) > 0
+        )
+
+        # Điểm vào M5 bổ sung: nến hiện tại cũng có thể là nến chạm EMA20.
+        # Phải đóng đúng hướng và vượt giá đóng của nến liền trước.
+        if soft_confirmation and consecutive(bars, 4, duration):
+            pullback = pullback or (
+                bool(touched.iloc[-4:].any())
+                and sign * (entry - opened) > 0
+                and sign * (entry - float(close.iloc[-2])) > 0
+            )
+
+        breakout = False
+        if BREAKOUT and consecutive(bars, zone_len + 1, duration):
+            zone = (
+                float(high.iloc[-zone_len - 1:-1].max())
+                if sign == 1
+                else float(low.iloc[-zone_len - 1:-1].min())
+            )
+            breakout = sign * (entry - zone) > 0
+
+        if not pullback and not breakout:
+            return None, f"{label}: chưa xác nhận hồi EMA20 hoặc phá vùng."
+
+        # SL ngoài đỉnh/đáy 4 nến gần nhất, thêm đệm ATR.
+        structure = float(low.iloc[-4:].min() if sign == 1 else high.iloc[-4:].max())
+        stop = structure - sign * 0.15 * atr
+        risk = max(0.8 * atr, sign * (entry - stop))
+        if not math.isfinite(risk) or risk > 2.0 * atr:
+            return None, f"{label}: SL xa hơn 2 ATR, bỏ qua."
+
+        setup = "HỒI EMA20" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
+        return {
+            "side": side,
+            "entry": entry,
+            "sl": entry - sign * risk,
+            "tp1": entry + sign * risk,
+            "tp2": entry + sign * 2 * risk,
+            "tp3": entry + sign * 3 * risk,  # Giữ tương thích SQLite.
+            "setup": f"{label} | {setup}",
+        }, ""
+
+    signal, reason_m5 = evaluate(frame, "M5", M5, 6 if fast_m5 else 8, fast_m5)
+    if signal:
+        return signal, ""
+
+    # Chỉ xét M15 ở lần đóng tương ứng, không dùng lại tín hiệu
+    # M15 cũ khi sang nến M5 kế tiếp.
+    if use_m15_entry and m15_close_time == latest_close:
+        signal, reason_m15 = evaluate(m15, "M15", M15, 6, False)
+        if signal:
+            return signal, ""
+        return None, f"Xu hướng M15 {trend}. {reason_m5} {reason_m15}"
+
+    return None, f"Xu hướng M15 {trend}. {reason_m5}"
 
 
 # ==================== MỞ VÀ THEO DÕI LỆNH ====================
