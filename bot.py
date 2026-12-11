@@ -279,99 +279,100 @@ def queue_deploy_notice():
 
 # ==================== DỮ LIỆU M5 VÀ TÍN HIỆU ====================
 
-def fetch_closed_bars():
-    columns = ("Open", "High", "Low", "Close")
-    symbol = quote(GOLD_SYMBOL, safe="")
-
-    # Đổi host khi cần, nhưng tuyệt đối không tự đổi mã giá.
-    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
-        try:
-            response = requests.get(
-                f"https://{host}/v8/finance/chart/{symbol}",
-                params={"range": "5d", "interval": "5m"},
-                headers={"User-Agent": "Mozilla/5.0"},
-                timeout=(5, REQUEST_TIMEOUT),
-            )
-            response.raise_for_status()
-            result = response.json()["chart"]["result"][0]
-            timestamps = result["timestamp"]
-            if not timestamps:
-                continue
-
-            values = result["indicators"]["quote"][0]
-            frame = pd.DataFrame(
-                {name: values[name.lower()] for name in columns},
-                index=pd.to_datetime(timestamps, unit="s", utc=True),
-            )
-            for name in columns:
-                frame[name] = pd.to_numeric(frame[name], errors="coerce")
-
-            frame = frame.replace([math.inf, -math.inf], math.nan).dropna()
-            frame = frame.sort_index()
-            frame = frame.loc[~frame.index.duplicated(keep="last")]
-
-            cutoff = pd.Timestamp.now(tz=UTC) - BAR_DURATION - CLOSE_GRACE
-            valid = (
-                (frame["High"] >= frame[["Open", "Close"]].max(axis=1))
-                & (frame["Low"] <= frame[["Open", "Close"]].min(axis=1))
-                & (frame.index <= cutoff)
-            )
-            frame = frame.loc[valid].copy() + GOLD_OFFSET
-            if not frame.empty:
-                return frame
-
-        except (requests.RequestException, KeyError, IndexError,
-                TypeError, ValueError, AttributeError) as exc:
-            log.warning("Không đọc được %s từ %s (%s).",
-                        GOLD_SYMBOL, host, type(exc).__name__)
-
-    return pd.DataFrame(columns=columns)
-
-
 def make_signal(frame):
-    if len(frame) < 80:
+    """Tìm tín hiệu M5: phá Swing10 hoặc hồi về MA19 theo xu hướng."""
+    if frame is None or len(frame) < 80:
         return None
 
-    close = frame["Close"]
-    previous_close = close.shift(1)
-    ma19 = close.rolling(19).mean().iloc[-1]
-    ma59 = close.rolling(59).mean().iloc[-1]
+    close_series = frame["Close"]
+    prior_close = close_series.shift(1)
 
-    true_range = pd.concat([
-        frame["High"] - frame["Low"],
-        (frame["High"] - previous_close).abs(),
-        (frame["Low"] - previous_close).abs(),
-    ], axis=1).max(axis=1)
-    atr = true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean().iloc[-1]
+    ma19 = float(close_series.rolling(19).mean().iloc[-1])
+    ma59 = float(close_series.rolling(59).mean().iloc[-1])
 
-    # Swing10 không bao gồm nến đang xét tín hiệu.
-    swing_high = frame["High"].rolling(10).max().shift(1).iloc[-1]
-    swing_low = frame["Low"].rolling(10).min().shift(1).iloc[-1]
-    entry = float(close.iloc[-1])
+    true_range = pd.concat(
+        [
+            frame["High"] - frame["Low"],
+            (frame["High"] - prior_close).abs(),
+            (frame["Low"] - prior_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
 
-    if atr <= 0 or not all(
-        math.isfinite(v) for v in (entry, ma19, ma59, atr, swing_high, swing_low)
-    ):
+    atr = float(
+        true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14)
+        .mean()
+        .iloc[-1]
+    )
+
+    # Không tính nến đang xét vào đỉnh/đáy của 10 nến trước.
+    swing_high = float(frame["High"].rolling(10).max().shift(1).iloc[-1])
+    swing_low = float(frame["Low"].rolling(10).min().shift(1).iloc[-1])
+
+    bar = frame.iloc[-1]  # Nguồn dữ liệu đã lọc chỉ lấy nến đóng.
+    entry = float(bar["Close"])
+    opened = float(bar["Open"])
+    low = float(bar["Low"])
+    high = float(bar["High"])
+    previous_close = float(close_series.iloc[-2])
+
+    values = (
+        ma19, ma59, atr, swing_high, swing_low,
+        entry, opened, low, high, previous_close,
+    )
+    if not all(math.isfinite(value) for value in values) or atr <= 0:
+        log.warning("Bỏ qua tín hiệu M5: chỉ báo hoặc giá không hợp lệ.")
         return None
 
-    if ma19 > ma59 and entry > ma19 and entry > swing_high:
+    # Cho phép nến chỉ cần tiến đến gần MA19, không bắt buộc chạm đúng.
+    tolerance = 0.20 * atr
+
+    buy_breakout = ma19 > ma59 and entry > ma19 and entry > swing_high
+    sell_breakout = ma19 < ma59 and entry < ma19 and entry < swing_low
+
+    buy_pullback = (
+        ma19 > ma59
+        and low <= ma19 + tolerance
+        and entry > ma19
+        and entry > opened
+        and entry > previous_close
+    )
+    sell_pullback = (
+        ma19 < ma59
+        and high >= ma19 - tolerance
+        and entry < ma19
+        and entry < opened
+        and entry < previous_close
+    )
+
+    if buy_breakout or buy_pullback:
         side, direction = "BUY", 1
+        setup = "PHÁ SWING10" if buy_breakout else "HỒI MA19"
         sl = min(entry - 1.8 * atr, swing_low)
-    elif ma19 < ma59 and entry < ma19 and entry < swing_low:
+    elif sell_breakout or sell_pullback:
         side, direction = "SELL", -1
+        setup = "PHÁ SWING10" if sell_breakout else "HỒI MA19"
         sl = max(entry + 1.8 * atr, swing_high)
     else:
+        log.info(
+            "M5 %s | Chưa có điểm vào | Close=%.2f MA19=%.2f MA59=%.2f ATR=%.3f",
+            GOLD_SYMBOL, entry, ma19, ma59, atr,
+        )
         return None
 
+    log.info(
+        "M5 %s | Tín hiệu ứng viên: %s %s | Entry=%.2f SL=%.2f",
+        GOLD_SYMBOL, setup, side, entry, sl,
+    )
     return {
         "bar_time": frame.index[-1].isoformat(),
         "side": side,
         "entry": entry,
-        "sl": float(sl),
-        "tp1": float(entry + direction * 1.2 * atr),
-        "tp2": float(entry + direction * 2.4 * atr),
-        # Cột TP3 giữ lại cho tương thích DB; bản này không giao dịch đến TP3.
-        "tp3": float(entry + direction * 3.6 * atr),
+        "sl": sl,
+        "tp1": entry + direction * 1.2 * atr,
+        "tp2": entry + direction * 2.4 * atr,
+        # Giữ trường TP3 để tương thích dữ liệu; bản này đóng ở TP2.
+        "tp3": entry + direction * 3.6 * atr,
     }
 
 
