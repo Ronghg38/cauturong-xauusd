@@ -271,15 +271,20 @@ def poll_commands():
         cursor = int(meta(conn, key, "0"))
 
     data, delay, error = telegram("getUpdates", {
-        "offset": cursor, "limit": 30, "timeout": 0,
+        "offset": cursor,
+        "limit": 30,
+        "timeout": 0,
         "allowed_updates": ["message"],
     })
-        if data is None:
+
+    if data is None:
         log.warning("Chưa đọc được lệnh Telegram: %s.", error)
 
-        if error == "HTTP 409" and os.getenv(
+        clear_webhook = os.getenv(
             "CLEAR_OLD_TELEGRAM_WEBHOOK", "0"
-        ).strip() == "1":
+        ).strip() == "1"
+
+        if error == "HTTP 409" and clear_webhook:
             info, _, check_error = telegram("getWebhookInfo", {})
 
             if info is None:
@@ -298,6 +303,7 @@ def poll_commands():
                 )
 
         return max(15, delay)
+
     updates = data.get("result") or []
     if not updates:
         return 5
@@ -309,6 +315,7 @@ def poll_commands():
                 continue
             if int(time.time()) - int(message.get("date") or 0) > 300:
                 continue
+
             words = (message.get("text") or "").strip().lower().split()
             command = words[0].split("@", 1)[0] if words else ""
 
@@ -319,12 +326,14 @@ def poll_commands():
                     text += "\n⚠️ Đây là kết quả cũ; bot chưa hoàn tất lần quét mới."
                 enqueue(conn, text)
             elif command == "/start":
-                enqueue(conn, "✅ Bot đang nhận lệnh. Gõ /check để xem lần quét gần nhất.")
+                enqueue(
+                    conn,
+                    "✅ Bot đang nhận lệnh. Gõ /check để xem lần quét gần nhất."
+                )
 
         save_meta(conn, key, max(item["update_id"] for item in updates) + 1)
+
     return 5
-
-
 # ==================== NGUỒN NẾN ====================
 
 def fetch_bars():
