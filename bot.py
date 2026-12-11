@@ -274,10 +274,30 @@ def poll_commands():
         "offset": cursor, "limit": 30, "timeout": 0,
         "allowed_updates": ["message"],
     })
-    if data is None:
+        if data is None:
         log.warning("Chưa đọc được lệnh Telegram: %s.", error)
-        return max(15, delay)
 
+        if error == "HTTP 409" and os.getenv(
+            "CLEAR_OLD_TELEGRAM_WEBHOOK", "0"
+        ).strip() == "1":
+            info, _, check_error = telegram("getWebhookInfo", {})
+
+            if info is None:
+                log.warning("Không kiểm tra được webhook: %s", check_error)
+            elif (info.get("result") or {}).get("url"):
+                result, _, delete_error = telegram(
+                    "deleteWebhook", {"drop_pending_updates": False}
+                )
+                if result is not None and result.get("result") is True:
+                    log.info("Đã gỡ webhook Telegram cũ.")
+                    return 5
+                log.warning("Không gỡ được webhook: %s", delete_error)
+            else:
+                log.warning(
+                    "Không có webhook. Kiểm tra bot khác đang đọc lệnh Telegram."
+                )
+
+        return max(15, delay)
     updates = data.get("result") or []
     if not updates:
         return 5
