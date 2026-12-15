@@ -321,6 +321,7 @@ def poll_commands():
     if not updates:
         return 5
 
+    replied = False
     with db(write=True) as conn:
         for update in updates:
             message = update.get("message") or {}
@@ -338,13 +339,18 @@ def poll_commands():
                 if stamp and time.time() - stamp > max(120, 2 * POLL):
                     text += "\n⚠️ Đây là kết quả cũ; bot chưa hoàn tất lần quét mới."
                 enqueue(conn, text)
+                replied = True
             elif command == "/start":
                 enqueue(
                     conn,
                     "✅ Bot đang nhận lệnh. Gõ /check để xem lần quét gần nhất."
                 )
+                replied = True
 
         save_meta(conn, key, max(item["update_id"] for item in updates) + 1)
+
+    if replied:
+        flush_outbox()
 
     return 5
 
@@ -658,8 +664,6 @@ def monitor_trade(conn, trade, frame):
 
     tp1_delta = sign * (tp1 - entry)
     tp2_delta = sign * (tp2 - entry)
-    tp3_delta = sign * (tp3 - entry)
-    tp1_eq_delta = 0.5 * tp1_delta if tp1_hit else 0.0
 
     status_notes = []
 
@@ -724,13 +728,12 @@ def monitor_trade(conn, trade, frame):
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
         if tp1_reached and not tp1_hit:
             tp1_hit = 1
-            tp1_eq_delta = 0.5 * tp1_delta
             enqueue(conn, (
                 f"🎯 CHỐT LÃI TP1\n"
                 f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
                 f"Giá TP1: {tp1:.3f}\n"
                 f"Chốt 50%: {fmt_pips(tp1_delta)} Pips\n"
-                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_eq_delta)} Pips\n"
+                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta)} Pips\n"
                 f"Phần còn lại 50% tiếp tục theo SL/TP2."
             ))
             status_notes.append(f"Chốt 50% TP1 ({tp1:.3f}).")
