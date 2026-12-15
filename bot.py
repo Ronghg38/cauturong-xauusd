@@ -46,17 +46,25 @@ def env_int(name, default, minimum, maximum):
     return value
 
 
+def env_float(name, default, minimum, maximum):
+    value = float(os.getenv(name, str(default)))
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} phải nằm trong khoảng {minimum}–{maximum}.")
+    return value
+
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-OFFSET = float(os.getenv("GOLD_OFFSET", "0"))
+OFFSET = float(os.getenv("GOLD_OFFSET", "-9.5"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
 BACKGROUND = flag("RUN_BACKGROUND", "1")
 COMMANDS = flag("TELEGRAM_COMMANDS", "1")
 BREAKOUT = flag("ENABLE_BREAKOUT", "1")
+MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.08", 0.0, 2.0)
 POLL = env_int("POLL_SECONDS", 60, 15, 3600)
 TIMEOUT = env_int("REQUEST_TIMEOUT", 10, 2, 60)
 MAX_AGE = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
@@ -253,9 +261,9 @@ def queue_deploy_notice():
         if meta(conn, key):
             return
         text = (
-            "✅ BOT ĐÃ CẬP NHẬT CODE (EMA9 / EMA20 + LỌC DỐC)\n"
+            "✅ BOT ĐÃ CẬP NHẬT CODE (EMA9 / EMA20 + DỐC ATR)\n"
             f"Bot: {BOT_LABEL}\nPhiên bản: {REVISION[:12]}\n"
-            f"Đang theo dõi: {SYMBOL} | M5 + M15\n"
+            f"Đang theo dõi: {SYMBOL} (offset {OFFSET:+.3f}) | M5 + M15\n"
             f"Giờ Việt Nam: {now_vn():%H:%M:%S %d/%m/%Y}\n"
             "Chế độ: tín hiệu và theo dõi mô phỏng."
         )
@@ -379,14 +387,28 @@ def fetch_bars():
     return best
 
 
-# ==================== CHIẾN LƯỢC M15 + M5 (EMA9 & EMA20 + ĐỘ DỐC) ====================
+# ==================== CHIẾN LƯỢC M15 + M5 (EMA9 & EMA20 + DỐC ATR) ====================
 
 def ema(series, length):
     return series.ewm(span=length, adjust=False, min_periods=length).mean()
 
 
+def calc_atr_series(bars):
+    close, high, low = bars["Close"], bars["High"], bars["Low"]
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [
+            high - low,
+            (high - previous_close).abs(),
+            (low - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+
+
 def find_signal(frame):
-    """Lọc xu hướng M15 bằng EMA9, EMA20 và độ dốc cùng chiều; xét vào lệnh M5/M15."""
+    """Lọc xu hướng M15 bằng EMA9, EMA20 và độ dốc tối thiểu theo ATR; xét vào lệnh M5/M15."""
     if frame is None or len(frame) < 180:
         count = 0 if frame is None else len(frame)
         return None, f"Chưa đủ dữ liệu: {count}/180 nến M5."
@@ -414,6 +436,7 @@ def find_signal(frame):
 
     close15 = m15["Close"]
     price15 = float(close15.iloc[-1])
+    atr15 = float(calc_atr_series(m15).iloc[-1])
     ema9_15_s = ema(close15, 9)
     ema20_15_s = ema(close15, 20)
 
@@ -422,21 +445,25 @@ def find_signal(frame):
     ema9_15_prev = float(ema9_15_s.iloc[-2])
     ema20_15_prev = float(ema20_15_s.iloc[-2])
 
-    if not all(
-        math.isfinite(x)
-        for x in (price15, ema9_15, ema20_15, ema9_15_prev, ema20_15_prev)
+    if (
+        not all(
+            math.isfinite(x)
+            for x in (price15, atr15, ema9_15, ema20_15, ema9_15_prev, ema20_15_prev)
+        )
+        or atr15 <= 0
     ):
-        return None, "EMA9/EMA20 M15 chưa đủ dữ liệu hợp lệ."
+        return None, "EMA9/EMA20 hoặc ATR M15 chưa đủ dữ liệu hợp lệ."
 
+    min_slope_15 = MIN_EMA_SLOPE_ATR * atr15
     up_trend_15 = (
         price15 > ema9_15 > ema20_15
-        and ema9_15 > ema9_15_prev
-        and ema20_15 > ema20_15_prev
+        and (ema9_15 - ema9_15_prev) >= min_slope_15
+        and (ema20_15 - ema20_15_prev) >= min_slope_15
     )
     down_trend_15 = (
         price15 < ema9_15 < ema20_15
-        and ema9_15 < ema9_15_prev
-        and ema20_15 < ema20_15_prev
+        and (ema9_15_prev - ema9_15) >= min_slope_15
+        and (ema20_15_prev - ema20_15) >= min_slope_15
     )
 
     if up_trend_15:
@@ -446,7 +473,7 @@ def find_signal(frame):
     else:
         return (
             None,
-            "M15 chưa rõ xu hướng: giá, EMA9, EMA20 hoặc độ dốc chưa đồng thuận.",
+            f"M15 chưa rõ xu hướng: thiếu đồng thuận hoặc độ dốc EMA9/EMA20 < {MIN_EMA_SLOPE_ATR} ATR.",
         )
 
     def consecutive(bars, count, duration):
@@ -459,18 +486,7 @@ def find_signal(frame):
         close, high, low = bars["Close"], bars["High"], bars["Low"]
         line9 = ema(close, 9)
         line20 = ema(close, 20)
-        previous_close = close.shift(1)
-        true_range = pd.concat(
-            [
-                high - low,
-                (high - previous_close).abs(),
-                (low - previous_close).abs(),
-            ],
-            axis=1,
-        ).max(axis=1)
-        atr_series = true_range.ewm(
-            alpha=1 / 14, adjust=False, min_periods=14
-        ).mean()
+        atr_series = calc_atr_series(bars)
 
         entry = float(close.iloc[-1])
         opened = float(bars["Open"].iloc[-1])
@@ -489,9 +505,14 @@ def find_signal(frame):
         ):
             return None, f"{label}: chỉ báo EMA9/EMA20 hoặc ATR không hợp lệ."
 
-        # Yêu cầu EMA9 và EMA20 dốc cùng chiều xu hướng trên khung xét tín hiệu.
-        if sign * (ema9_now - ema9_prev) <= 0 or sign * (ema20_now - ema20_prev) <= 0:
-            return None, f"{label}: EMA9 và EMA20 không dốc cùng chiều xu hướng."
+        min_slope = MIN_EMA_SLOPE_ATR * atr
+        slope9 = sign * (ema9_now - ema9_prev)
+        slope20 = sign * (ema20_now - ema20_prev)
+        if slope9 < min_slope or slope20 < min_slope:
+            return (
+                None,
+                f"{label}: độ dốc EMA9/EMA20 ({slope9 / atr:.3f} / {slope20 / atr:.3f} ATR) nhỏ hơn ngưỡng {MIN_EMA_SLOPE_ATR:.3f} ATR.",
+            )
 
         if sign == 1 and not (ema9_now >= ema20_now):
             return None, f"{label}: EMA9 chưa nằm trên EMA20."
@@ -560,9 +581,9 @@ def find_signal(frame):
         signal, reason_m15 = evaluate(m15, "M15", M15, 6, False)
         if signal:
             return signal, ""
-        return None, f"Xu hướng M15 {trend} (EMA9/EMA20 dốc). {reason_m5} {reason_m15}"
+        return None, f"Xu hướng M15 {trend} (dốc >= {MIN_EMA_SLOPE_ATR} ATR). {reason_m5} {reason_m15}"
 
-    return None, f"Xu hướng M15 {trend} (EMA9/EMA20 dốc). {reason_m5}"
+    return None, f"Xu hướng M15 {trend} (dốc >= {MIN_EMA_SLOPE_ATR} ATR). {reason_m5}"
 
 
 # ==================== MỞ VÀ THEO DÕI LỆNH ====================
@@ -592,10 +613,12 @@ def open_trade(conn, bar_time, signal):
           ts, ts, opened.isoformat()))
     trade_id = f"{row.lastrowid:03d}"
     save_meta(conn, key, ts)
+    raw_entry = entry - OFFSET
     enqueue(conn, (
         f"🔥 LỆNH {vn_side(side)} ({BOT_LABEL})\n"
-        f"Cặp: {SYMBOL} | m5 ID: {trade_id}\n"
-        f"Entry: {entry:.3f}\nSL: {sl:.3f}\nTP1: {tp1:.3f}\nTP2: {tp2:.3f}\n"
+        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | m5 ID: {trade_id}\n"
+        f"Entry: {entry:.3f} (gốc {raw_entry:.3f})\n"
+        f"SL: {sl:.3f} | TP1: {tp1:.3f} | TP2: {tp2:.3f}\n"
         f"Thiết lập: {signal['setup']}\n"
         f"Nến đóng: {(bar_time + M5).tz_convert(VN):%H:%M %d/%m} (VN)\n"
         "Tín hiệu mô phỏng."
@@ -743,7 +766,7 @@ def maybe_send_daily_summary(conn):
 
     text = (
         f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y} ({BOT_LABEL})\n"
-        f"Cặp: {SYMBOL} | M5/M15 (EMA9/EMA20)\n"
+        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | M5/M15 (EMA9/EMA20)\n"
         f"Tổng lệnh mở: {total} | Đã đóng: {len(closed_rows)} | Đang mở: {len(open_rows)}\n"
         f"Thắng/Hòa/Thua: {wins}/{be_count}/{losses}\n"
         f"Tổng biến động: {pips(total_points):+.1f} pip ({total_points:+.3f})"
@@ -767,9 +790,10 @@ def run_cycle():
 
         maybe_send_daily_summary(conn)
 
+        last_price_txt = f" | Giá: {float(frame['Close'].iloc[-1]):.3f}" if frame is not None and not frame.empty else ""
         scan_ts = int(time.time())
         scan_text = (
-            f"📡 QUÉT {SYMBOL} ({BOT_LABEL})\n"
+            f"📡 QUÉT {SYMBOL}{last_price_txt} ({BOT_LABEL})\n"
             f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}\n"
             f"Trạng thái: {detail}"
         )
@@ -829,6 +853,7 @@ def health():
         "ok": True,
         "bot": BOT_LABEL,
         "symbol": SYMBOL,
+        "offset": OFFSET,
         "revision": REVISION[:12],
         "has_open_trade": open_row is not None,
         "outbox_pending": outbox_count,
