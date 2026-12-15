@@ -57,7 +57,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7F
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-OFFSET = float(os.getenv("GOLD_OFFSET", "-14.0"))
+OFFSET = float(os.getenv("GOLD_OFFSET", "-21.5"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
@@ -656,6 +656,7 @@ def monitor_trade(conn, trade, frame):
     sl = float(trade["sl"])
     tp1 = float(trade["tp1"])
     tp2 = float(trade["tp2"])
+    tp3 = float(trade["tp3"])
     tp1_hit = int(trade["tp1_hit"])
     tp2_hit = int(trade["tp2_hit"])
     be_moved = int(trade["be_moved"])
