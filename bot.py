@@ -64,7 +64,7 @@ DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 BACKGROUND = flag("RUN_BACKGROUND", "1")
 COMMANDS = flag("TELEGRAM_COMMANDS", "1")
 BREAKOUT = flag("ENABLE_BREAKOUT", "1")
-MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.08", 0.0, 2.0)
+MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.02", 0.0, 2.0)
 POLL = env_int("POLL_SECONDS", 60, 15, 3600)
 TIMEOUT = env_int("REQUEST_TIMEOUT", 10, 2, 60)
 MAX_AGE = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
@@ -91,7 +91,7 @@ REVISION = (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("gold_m5")
+log = logging.getLogger("gold_m5_m15")
 app = Flask(__name__)
 
 
@@ -129,13 +129,15 @@ def db(write=False):
 
 
 def init_db():
-    with db() as conn:
+    with db(write=True) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY,
             trade_date TEXT NOT NULL,
             order_no INTEGER NOT NULL,
+            timeframe TEXT NOT NULL DEFAULT 'M5'
+                CHECK(timeframe IN ('M5','M15')),
             symbol TEXT NOT NULL,
             price_offset REAL NOT NULL,
             side TEXT NOT NULL CHECK(side IN ('BUY','SELL')),
@@ -160,9 +162,6 @@ def init_db():
             points REAL,
             UNIQUE(trade_date, order_no)
         );
-        CREATE UNIQUE INDEX IF NOT EXISTS one_open_trade
-            ON trades(status) WHERE status='OPEN';
-        CREATE INDEX IF NOT EXISTS trades_closed_at ON trades(closed_at);
         CREATE TABLE IF NOT EXISTS meta_state (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -173,6 +172,17 @@ def init_db():
             attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt_at INTEGER NOT NULL DEFAULT 0
         );
+        """)
+
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
+        if "timeframe" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN timeframe TEXT NOT NULL DEFAULT 'M5'")
+
+        conn.execute("DROP INDEX IF EXISTS one_open_trade")
+        conn.execute("CREATE INDEX IF NOT EXISTS trades_closed_at ON trades(closed_at)")
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS one_open_trade_per_tf
+            ON trades(timeframe) WHERE status='OPEN'
         """)
 
 
@@ -188,9 +198,17 @@ def save_meta(conn, key, value):
     """, (key, str(value)))
 
 
-def active_trade(conn):
-    row = conn.execute("SELECT * FROM trades WHERE status='OPEN'").fetchone()
+def active_trade_by_tf(conn, tf):
+    row = conn.execute(
+        "SELECT * FROM trades WHERE status='OPEN' AND timeframe=? ORDER BY id DESC LIMIT 1",
+        (tf,),
+    ).fetchone()
     return dict(row) if row else None
+
+
+def all_open_trades(conn):
+    rows = conn.execute("SELECT * FROM trades WHERE status='OPEN' ORDER BY id ASC").fetchall()
+    return [dict(r) for r in rows]
 
 
 def enqueue(conn, text):
@@ -226,7 +244,7 @@ def telegram(method, payload):
         return None, 0, type(exc).__name__
 
 
-def flush_outbox(limit=4):
+def flush_outbox(limit=6):
     if not telegram_ready():
         return
 
@@ -266,14 +284,14 @@ def queue_deploy_notice():
         if meta(conn, key):
             return
         text = (
-            "✅ BOT ĐÃ CẬP NHẬT CODE (EMA9 / EMA20 + DỐC ATR)\n"
+            "✅ BOT ĐÃ CẬP NHẬT CODE (M5 & M15 RIÊNG BIỆT)\n"
             f"Bot: {BOT_LABEL}\nPhiên bản: {REVISION[:12]}\n"
-            f"Đang theo dõi: {SYMBOL} (offset {OFFSET:+.3f}) | M5 + M15\n"
+            f"Đang theo dõi: {SYMBOL} (offset {OFFSET:+.3f}) | M5 riêng & M15 riêng\n"
             f"Giờ Việt Nam: {now_vn():%H:%M:%S %d/%m/%Y}\n"
             "Chế độ: tín hiệu và theo dõi mô phỏng."
         )
         if COMMANDS and CHAT_ID.lstrip("-").isdigit():
-            text += "\nGõ /check để xem kết quả quét gần nhất."
+            text += "\nGõ /check để xem kết quả quét M5 và M15 gần nhất."
         enqueue(conn, text)
         save_meta(conn, key, "queued")
 
@@ -292,14 +310,9 @@ def poll_commands():
 
     if data is None:
         log.warning("Chưa đọc được lệnh Telegram: %s.", error)
-
-        clear_webhook = os.getenv(
-            "CLEAR_OLD_TELEGRAM_WEBHOOK", "0"
-        ).strip() == "1"
-
+        clear_webhook = os.getenv("CLEAR_OLD_TELEGRAM_WEBHOOK", "0").strip() == "1"
         if error == "HTTP 409" and clear_webhook:
             info, _, check_error = telegram("getWebhookInfo", {})
-
             if info is None:
                 log.warning("Không kiểm tra được webhook: %s", check_error)
             elif (info.get("result") or {}).get("url"):
@@ -311,10 +324,7 @@ def poll_commands():
                     return 5
                 log.warning("Không gỡ được webhook: %s", delete_error)
             else:
-                log.warning(
-                    "Không có webhook. Kiểm tra bot khác đang đọc lệnh Telegram."
-                )
-
+                log.warning("Không có webhook. Kiểm tra bot khác đang đọc lệnh Telegram.")
         return max(15, delay)
 
     updates = data.get("result") or []
@@ -343,7 +353,7 @@ def poll_commands():
             elif command == "/start":
                 enqueue(
                     conn,
-                    "✅ Bot đang nhận lệnh. Gõ /check để xem lần quét gần nhất."
+                    "✅ Bot đang nhận lệnh. Gõ /check để xem trạng thái M5 và M15."
                 )
                 replied = True
 
@@ -398,7 +408,23 @@ def fetch_bars():
     return best
 
 
-# ==================== CHIẾN LƯỢC M15 + M5 (EMA9 & EMA20 + DỐC ATR) ====================
+def build_m15_frame(frame):
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=FIELDS)
+    latest_close = frame.index[-1] + M5
+    groups = frame.resample("15min", label="left", closed="left")
+    m15 = groups.agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    })
+    complete = groups["Close"].count().eq(3)
+    m15 = m15.loc[complete & (m15.index + M15 <= latest_close)].dropna()
+    return m15
+
+
+# ==================== CHIẾN LƯỢC RIÊNG CHO TỪNG KHUNG ====================
 
 def ema(series, length):
     return series.ewm(span=length, adjust=False, min_periods=length).mean()
@@ -418,192 +444,123 @@ def calc_atr_series(bars):
     return true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
 
 
-def find_signal(frame):
-    """Lọc xu hướng M15 bằng EMA9, EMA20 và độ dốc tối thiểu theo ATR; xét vào lệnh M5/M15."""
-    if frame is None or len(frame) < 180:
-        count = 0 if frame is None else len(frame)
-        return None, f"Chưa đủ dữ liệu: {count}/180 nến M5."
+def evaluate_timeframe(bars, tf):
+    """Đánh giá tín hiệu độc lập cho khung M5 hoặc M15 (EMA9 / EMA20 + độ dốc ATR)."""
+    is_m5 = tf == "M5"
+    duration = M5 if is_m5 else M15
+    min_bars = 180 if is_m5 else 50
+    fast_mode = flag("ENABLE_FAST_M5", "1") if is_m5 else flag("ENABLE_FAST_M15", "1")
+    zone_len = 5 if fast_mode else 7
 
-    fast_m5 = flag("ENABLE_FAST_M5", "1")
-    use_m15_entry = flag("ENABLE_M15_ENTRY", "1")
-    latest_close = frame.index[-1] + M5
+    if bars is None or len(bars) < min_bars:
+        count = 0 if bars is None else len(bars)
+        return None, f"[{tf}] Chưa đủ dữ liệu: {count}/{min_bars} nến {tf}."
 
-    groups = frame.resample("15min", label="left", closed="left")
-    m15 = groups.agg({
-        "Open": "first",
-        "High": "max",
-        "Low": "min",
-        "Close": "last",
-    })
-    complete = groups["Close"].count().eq(3)
-    m15 = m15.loc[complete & (m15.index + M15 <= latest_close)]
+    def consecutive(index_slice, count, step):
+        return len(index_slice) == count and bool(
+            ((index_slice[1:] - index_slice[:-1]) == step).all()
+        )
 
-    if len(m15) < 50:
-        return None, f"Chưa đủ dữ liệu: {len(m15)}/50 nến M15."
+    close, high, low = bars["Close"], bars["High"], bars["Low"]
+    line9 = ema(close, 9)
+    line20 = ema(close, 20)
+    atr_series = calc_atr_series(bars)
 
-    m15_close_time = m15.index[-1] + M15
-    if m15_close_time != latest_close.floor("15min"):
-        return None, "Thiếu nến M15 gần nhất; chưa xét tín hiệu."
-
-    close15 = m15["Close"]
-    price15 = float(close15.iloc[-1])
-    atr15 = float(calc_atr_series(m15).iloc[-1])
-    ema9_15_s = ema(close15, 9)
-    ema20_15_s = ema(close15, 20)
-
-    ema9_15 = float(ema9_15_s.iloc[-1])
-    ema20_15 = float(ema20_15_s.iloc[-1])
-    ema9_15_prev = float(ema9_15_s.iloc[-2])
-    ema20_15_prev = float(ema20_15_s.iloc[-2])
+    entry = float(close.iloc[-1])
+    opened = float(bars["Open"].iloc[-1])
+    atr = float(atr_series.iloc[-1])
+    ema9_now = float(line9.iloc[-1])
+    ema20_now = float(line20.iloc[-1])
+    ema9_prev = float(line9.iloc[-2])
+    ema20_prev = float(line20.iloc[-2])
 
     if (
         not all(
             math.isfinite(x)
-            for x in (price15, atr15, ema9_15, ema20_15, ema9_15_prev, ema20_15_prev)
+            for x in (entry, opened, atr, ema9_now, ema20_now, ema9_prev, ema20_prev)
         )
-        or atr15 <= 0
+        or atr <= 0
     ):
-        return None, "EMA9/EMA20 hoặc ATR M15 chưa đủ dữ liệu hợp lệ."
+        return None, f"[{tf}] Chỉ báo EMA9/EMA20 hoặc ATR chưa hợp lệ."
 
-    min_slope_15 = MIN_EMA_SLOPE_ATR * atr15
-    up_trend_15 = (
-        price15 > ema9_15 > ema20_15
-        and (ema9_15 - ema9_15_prev) >= min_slope_15
-        and (ema20_15 - ema20_15_prev) >= min_slope_15
-    )
-    down_trend_15 = (
-        price15 < ema9_15 < ema20_15
-        and (ema9_15_prev - ema9_15) >= min_slope_15
-        and (ema20_15_prev - ema20_15) >= min_slope_15
-    )
-
-    if up_trend_15:
-        sign, side, trend = 1, "BUY", "TĂNG"
-    elif down_trend_15:
-        sign, side, trend = -1, "SELL", "GIẢM"
+    if ema9_now > ema20_now and entry > ema20_now:
+        sign, side = 1, "BUY"
+    elif ema9_now < ema20_now and entry < ema20_now:
+        sign, side = -1, "SELL"
     else:
+        return None, f"[{tf}] Chưa đồng thuận cấu trúc giá và EMA9/EMA20."
+
+    min_slope = MIN_EMA_SLOPE_ATR * atr
+    slope9 = sign * (ema9_now - ema9_prev)
+    slope20 = sign * (ema20_now - ema20_prev)
+    if slope9 < min_slope or slope20 < min_slope:
         return (
             None,
-            f"M15 chưa rõ xu hướng: thiếu đồng thuận hoặc độ dốc EMA9/EMA20 < {MIN_EMA_SLOPE_ATR} ATR.",
+            f"[{tf}] Độ dốc EMA9/EMA20 ({slope9 / atr:.3f} / {slope20 / atr:.3f} ATR) < {MIN_EMA_SLOPE_ATR:.3f} ATR.",
         )
 
-    def consecutive(bars, count, duration):
-        index = bars.index[-count:]
-        return len(index) == count and bool(
-            ((index[1:] - index[:-1]) == duration).all()
+    gap = sign * (entry - ema20_now)
+    max_gap = 2.8 if fast_mode else 2.2
+    if gap > max_gap * atr:
+        return None, f"[{tf}] Giá đã xa EMA20 ({gap / atr:.2f} ATR), không đuổi giá."
+
+    touch_pad = (0.45 if fast_mode else 0.35) * atr_series
+    touched_ema20 = (low <= line20 + touch_pad) & (high >= line20 - touch_pad)
+    touched_ema9 = (low <= line9 + touch_pad) & (high >= line9 - touch_pad)
+    touched = touched_ema20 | touched_ema9
+    prior_extreme = float(high.iloc[-2] if sign == 1 else low.iloc[-2])
+
+    has_4 = consecutive(bars.index[-4:], 4, duration)
+    pullback = has_4 and bool(touched.iloc[-4:-1].any()) and sign * (entry - prior_extreme) > 0
+    if fast_mode and has_4:
+        pullback = pullback or (
+            bool(touched.iloc[-4:].any())
+            and sign * (entry - opened) > 0
+            and (sign * (entry - prior_extreme) > 0 or sign * (entry - float(close.iloc[-2])) > 0)
         )
 
-    def evaluate(bars, label, duration, zone_len, soft_confirmation):
-        close, high, low = bars["Close"], bars["High"], bars["Low"]
-        line9 = ema(close, 9)
-        line20 = ema(close, 20)
-        atr_series = calc_atr_series(bars)
-
-        entry = float(close.iloc[-1])
-        opened = float(bars["Open"].iloc[-1])
-        atr = float(atr_series.iloc[-1])
-        ema9_now = float(line9.iloc[-1])
-        ema20_now = float(line20.iloc[-1])
-        ema9_prev = float(line9.iloc[-2])
-        ema20_prev = float(line20.iloc[-2])
-
-        if (
-            not all(
-                math.isfinite(x)
-                for x in (entry, opened, atr, ema9_now, ema20_now, ema9_prev, ema20_prev)
-            )
-            or atr <= 0
-        ):
-            return None, f"{label}: chỉ báo EMA9/EMA20 hoặc ATR không hợp lệ."
-
-        min_slope = MIN_EMA_SLOPE_ATR * atr
-        slope9 = sign * (ema9_now - ema9_prev)
-        slope20 = sign * (ema20_now - ema20_prev)
-        if slope9 < min_slope or slope20 < min_slope:
-            return (
-                None,
-                f"{label}: độ dốc EMA9/EMA20 ({slope9 / atr:.3f} / {slope20 / atr:.3f} ATR) nhỏ hơn ngưỡng {MIN_EMA_SLOPE_ATR:.3f} ATR.",
-            )
-
-        if sign == 1 and not (ema9_now >= ema20_now):
-            return None, f"{label}: EMA9 chưa nằm trên EMA20."
-        if sign == -1 and not (ema9_now <= ema20_now):
-            return None, f"{label}: EMA9 chưa nằm dưới EMA20."
-
-        gap = sign * (entry - ema20_now)
-        max_gap = 2.0 if soft_confirmation else 1.5
-        if gap <= 0:
-            return None, f"{label}: giá chưa đóng đúng phía EMA20."
-        if gap > max_gap * atr:
-            return None, f"{label}: giá đã xa EMA20, không đuổi giá."
-
-        tolerance = 0.25 * atr_series
-        touched_ema20 = (low <= line20 + tolerance) & (high >= line20 - tolerance)
-        touched_ema9 = (low <= line9 + tolerance) & (high >= line9 - tolerance)
-        touched = touched_ema20 | touched_ema9
-        prior_extreme = float(high.iloc[-2] if sign == 1 else low.iloc[-2])
-
-        pullback = consecutive(bars, 4, duration) and (
-            bool(touched.iloc[-4:-1].any())
-            and sign * (entry - prior_extreme) > 0
+    breakout = False
+    if BREAKOUT and consecutive(bars.index[-zone_len - 1:], zone_len + 1, duration):
+        zone = (
+            float(high.iloc[-zone_len - 1:-1].max())
+            if sign == 1
+            else float(low.iloc[-zone_len - 1:-1].min())
         )
+        breakout = sign * (entry - zone) > 0
 
-        if soft_confirmation and consecutive(bars, 4, duration):
-            pullback = pullback or (
-                bool(touched.iloc[-4:].any())
-                and sign * (entry - opened) > 0
-                and sign * (entry - float(close.iloc[-2])) > 0
-            )
+    if not pullback and not breakout:
+        return None, f"[{tf}] Xu hướng {'TĂNG' if sign == 1 else 'GIẢM'} dốc đạt, chờ hồi EMA9/EMA20 hoặc phá vùng."
 
-        breakout = False
-        if BREAKOUT and consecutive(bars, zone_len + 1, duration):
-            zone = (
-                float(high.iloc[-zone_len - 1:-1].max())
-                if sign == 1
-                else float(low.iloc[-zone_len - 1:-1].min())
-            )
-            breakout = sign * (entry - zone) > 0
+    structure = float(low.iloc[-4:].min() if sign == 1 else high.iloc[-4:].max())
+    stop = structure - sign * 0.15 * atr
+    risk = max(0.8 * atr, sign * (entry - stop))
+    if not math.isfinite(risk) or risk > 2.2 * atr:
+        return None, f"[{tf}] SL xa hơn 2.2 ATR, bỏ qua."
 
-        if not pullback and not breakout:
-            return None, f"{label}: chưa xác nhận hồi EMA9/EMA20 hoặc phá vùng."
-
-        structure = float(low.iloc[-4:].min() if sign == 1 else high.iloc[-4:].max())
-        stop = structure - sign * 0.15 * atr
-        risk = max(0.8 * atr, sign * (entry - stop))
-        if not math.isfinite(risk) or risk > 2.0 * atr:
-            return None, f"{label}: SL xa hơn 2 ATR, bỏ qua."
-
-        setup = "HỒI EMA9/EMA20 DỐC" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
-        return {
-            "side": side,
-            "entry": entry,
-            "sl": entry - sign * risk,
-            "tp1": entry + sign * risk,
-            "tp2": entry + sign * 2 * risk,
-            "tp3": entry + sign * 3 * risk,
-            "setup": f"{label} | {setup}",
-        }, ""
-
-    signal, reason_m5 = evaluate(frame, "M5", M5, 6 if fast_m5 else 8, fast_m5)
-    if signal:
-        return signal, ""
-
-    if use_m15_entry and m15_close_time == latest_close:
-        signal, reason_m15 = evaluate(m15, "M15", M15, 6, False)
-        if signal:
-            return signal, ""
-        return None, f"Xu hướng M15 {trend} (dốc >= {MIN_EMA_SLOPE_ATR} ATR). {reason_m5} {reason_m15}"
-
-    return None, f"Xu hướng M15 {trend} (dốc >= {MIN_EMA_SLOPE_ATR} ATR). {reason_m5}"
+    setup = "HỒI EMA9/EMA20 DỐC" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
+    return {
+        "timeframe": tf,
+        "side": side,
+        "entry": entry,
+        "sl": entry - sign * risk,
+        "tp1": entry + sign * risk,
+        "tp2": entry + sign * 2 * risk,
+        "tp3": entry + sign * 3 * risk,
+        "setup": setup,
+        "bar_time": bars.index[-1],
+        "bar_close_time": bars.index[-1] + duration,
+    }, ""
 
 
-# ==================== MỞ VÀ THEO DÕI LỆNH ====================
+# ==================== MỞ VÀ THEO DÕI LỆNH THEO KHUNG ====================
 
-def open_trade(conn, bar_time, signal):
-    key = f"last_signal_bar:{SYMBOL}"
+def open_trade(conn, signal):
+    tf = signal["timeframe"]
+    bar_time = signal["bar_time"]
+    key = f"last_signal_bar:{SYMBOL}:{tf}"
     previous = meta(conn, key)
     if previous and bar_time <= pd.Timestamp(previous):
-        return "Nến này đã báo tín hiệu; không gửi trùng."
+        return f"[{tf}] Nến này đã báo tín hiệu; không gửi trùng."
 
     opened = now_vn()
     day = opened.date().isoformat()
@@ -617,37 +574,40 @@ def open_trade(conn, bar_time, signal):
     )
     row = conn.execute("""
         INSERT INTO trades (
-            trade_date,order_no,symbol,price_offset,side,entry,initial_sl,sl,
+            trade_date,order_no,timeframe,symbol,price_offset,side,entry,initial_sl,sl,
             tp1,tp2,tp3,bar_time,last_checked_bar,opened_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    """, (day, number, SYMBOL, OFFSET, side, entry, sl, sl, tp1, tp2, tp3,
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (day, number, tf, SYMBOL, OFFSET, side, entry, sl, sl, tp1, tp2, tp3,
           ts, ts, opened.isoformat()))
     trade_id = f"{row.lastrowid:03d}"
     save_meta(conn, key, ts)
     raw_entry = entry - OFFSET
     enqueue(conn, (
-        f"🔥 LỆNH {vn_side(side)} ({BOT_LABEL})\n"
-        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | m5 ID: {trade_id}\n"
+        f"🔥 MỞ LỆNH {vn_side(side)} [{tf}] ({BOT_LABEL})\n"
+        f"Khung: {tf} | Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | ID: {trade_id}\n"
         f"Entry: {entry:.3f} (gốc {raw_entry:.3f})\n"
         f"SL: {sl:.3f} | TP1: {tp1:.3f} | TP2: {tp2:.3f}\n"
-        f"Thiết lập: {signal['setup']}\n"
-        f"Nến đóng: {(bar_time + M5).tz_convert(VN):%H:%M %d/%m} (VN)\n"
+        f"Thiết lập: [{tf}] {signal['setup']}\n"
+        f"Nến {tf} đóng: {signal['bar_close_time'].tz_convert(VN):%H:%M %d/%m} (VN)\n"
         "Tín hiệu mô phỏng."
     ))
-    return f"Đã mở lệnh {vn_side(side)} ID {trade_id}: {signal['setup']}."
+    return f"[{tf}] Mở lệnh {vn_side(side)} ID {trade_id}: {signal['setup']}."
 
 
-def monitor_trade(conn, trade, frame):
+def monitor_trade(conn, trade, bars):
+    tf = trade["timeframe"]
+    duration = M5 if tf == "M5" else M15
+
     if trade["symbol"] != SYMBOL or trade["price_offset"] != OFFSET:
-        return f"Bỏ qua lệnh #{trade['id']:03d} (khác cấu hình symbol/offset hiện tại)."
+        return f"[{tf}] Bỏ qua lệnh #{trade['id']:03d} (khác cấu hình symbol/offset hiện tại)."
 
-    if frame is None or frame.empty:
-        return f"Đang theo dõi lệnh #{trade['id']:03d} (chưa có nến M5 mới)."
+    if bars is None or bars.empty:
+        return f"[{tf}] Đang theo dõi lệnh #{trade['id']:03d} (chưa có nến {tf} mới)."
 
     last_checked = pd.Timestamp(trade["last_checked_bar"])
-    new_bars = frame.loc[frame.index > last_checked]
+    new_bars = bars.loc[bars.index > last_checked]
     if new_bars.empty:
-        return f"Đang theo dõi lệnh #{trade['id']:03d} (chờ nến M5 đóng mới)."
+        return f"[{tf}] Đang theo dõi lệnh #{trade['id']:03d} (chờ nến {tf} đóng mới)."
 
     side = trade["side"]
     side_vn = vn_side(side)
@@ -656,14 +616,12 @@ def monitor_trade(conn, trade, frame):
     sl = float(trade["sl"])
     tp1 = float(trade["tp1"])
     tp2 = float(trade["tp2"])
-    tp3 = float(trade["tp3"])
     tp1_hit = int(trade["tp1_hit"])
     tp2_hit = int(trade["tp2_hit"])
     be_moved = int(trade["be_moved"])
     trade_id = f"{int(trade['id']):03d}"
 
     tp1_delta = sign * (tp1 - entry)
-
     status_notes = []
 
     def finalize_trade(exit_price, reason_label, bar_ts, tp2_flag=0):
@@ -703,12 +661,13 @@ def monitor_trade(conn, trade, frame):
             rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta)} Pips"
 
         enqueue(conn, (
-            f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn}\n"
-            f"Cặp: {SYMBOL} | m5 ID: {trade_id}\n"
+            f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn} [{tf}]\n"
+            f"Khung: {tf} | Cặp: {SYMBOL} | ID: {trade_id}\n"
             f"Lý do: 🛑 {reason_label}\n"
             f"{tp1_line}\n"
             f"{rem_line}\n"
-            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta)} Pips (quy đổi toàn lệnh)"
+            f"TỔNG LÃI/LỖ ID {trade_id} [{tf}]: {badge} {fmt_pips(total_eq_delta)} Pips (quy đổi toàn lệnh)\n"
+            f"Nến {tf} đóng: {(bar_ts + duration).tz_convert(VN):%H:%M %d/%m} (VN)"
         ))
 
     latest_bar_ts = last_checked
@@ -722,14 +681,14 @@ def monitor_trade(conn, trade, frame):
         if sl_hit:
             reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
             finalize_trade(sl, reason_label, bar_ts, tp2_flag=0)
-            return f"Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.3f}."
+            return f"[{tf}] Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.3f}."
 
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
         if tp1_reached and not tp1_hit:
             tp1_hit = 1
             enqueue(conn, (
-                f"🎯 CHỐT LÃI TP1\n"
-                f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
+                f"🎯 CHỐT LÃI TP1 [{tf}]\n"
+                f"Khung: {tf} | Lệnh: {side_vn} {SYMBOL} | ID: {trade_id}\n"
                 f"Giá TP1: {tp1:.3f}\n"
                 f"Chốt 50%: {fmt_pips(tp1_delta)} Pips\n"
                 f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta)} Pips\n"
@@ -741,8 +700,8 @@ def monitor_trade(conn, trade, frame):
                 sl = entry
                 be_moved = 1
                 enqueue(conn, (
-                    f"🛡️ DỜI SL HÒA VỐN\n"
-                    f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
+                    f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
+                    f"Khung: {tf} | Lệnh: {side_vn} {SYMBOL} | ID: {trade_id}\n"
                     f"SL mới: {sl:.3f} — Phần còn lại đã khóa rủi ro."
                 ))
                 status_notes.append(f"Dời SL hòa vốn {sl:.3f}.")
@@ -750,7 +709,7 @@ def monitor_trade(conn, trade, frame):
         tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
         if tp2_reached:
             finalize_trade(tp2, "Đạt mục tiêu TP2", bar_ts, tp2_flag=1)
-            return f"Lệnh #{trade_id} đạt TP2 tại {tp2:.3f} và đóng hoàn toàn."
+            return f"[{tf}] Lệnh #{trade_id} đạt TP2 tại {tp2:.3f} và đóng hoàn toàn."
 
     conn.execute("""
         UPDATE trades
@@ -759,8 +718,8 @@ def monitor_trade(conn, trade, frame):
     """, (sl, tp1_hit, tp2_hit, be_moved, latest_bar_ts.isoformat(), trade["id"]))
 
     if status_notes:
-        return f"Lệnh #{trade_id}: " + " ".join(status_notes)
-    return f"Đang mở lệnh {side_vn} #{trade_id} (Entry {entry:.3f}, SL {sl:.3f})."
+        return f"[{tf}] Lệnh #{trade_id}: " + " ".join(status_notes)
+    return f"[{tf}] Đang mở lệnh {side_vn} #{trade_id} (Entry {entry:.3f}, SL {sl:.3f})."
 
 
 # ==================== TỔNG KẾT NGÀY & VÒNG LẶP CHÍNH ====================
@@ -784,46 +743,64 @@ def maybe_send_daily_summary(conn):
         (day_str,),
     ).fetchall()
 
-    total = len(rows)
-    closed_rows = [r for r in rows if r["status"] == "CLOSED"]
-    open_rows = [r for r in rows if r["status"] == "OPEN"]
-    wins = sum(1 for r in closed_rows if (r["points"] or 0.0) > 1e-9)
-    losses = sum(1 for r in closed_rows if (r["points"] or 0.0) < -1e-9)
-    be_count = len(closed_rows) - wins - losses
-    total_points = sum(float(r["points"] or 0.0) for r in closed_rows)
+    def tf_block(tf_label):
+        sub = [r for r in rows if r["timeframe"] == tf_label]
+        closed_sub = [r for r in sub if r["status"] == "CLOSED"]
+        open_sub = [r for r in sub if r["status"] == "OPEN"]
+        w = sum(1 for r in closed_sub if (r["points"] or 0.0) > 1e-9)
+        l = sum(1 for r in closed_sub if (r["points"] or 0.0) < -1e-9)
+        b = len(closed_sub) - w - l
+        pts = sum(float(r["points"] or 0.0) for r in closed_sub)
+        return (
+            f"• {tf_label}: {len(sub)} lệnh (đóng {len(closed_sub)}, mở {len(open_sub)}) "
+            f"| W/BE/L: {w}/{b}/{l} | {fmt_pips(pts)} Pips"
+        )
 
+    total_points = sum(float(r["points"] or 0.0) for r in rows if r["status"] == "CLOSED")
     text = (
         f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y} ({BOT_LABEL})\n"
-        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | M5/M15 (EMA9/EMA20)\n"
-        f"Tổng lệnh mở: {total} | Đã đóng: {len(closed_rows)} | Đang mở: {len(open_rows)}\n"
-        f"Thắng/Hòa/Thua: {wins}/{be_count}/{losses}\n"
-        f"Tổng biến động (quy đổi toàn lệnh): {fmt_pips(total_points)} Pips ({total_points:+.3f})"
+        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f})\n"
+        f"{tf_block('M5')}\n"
+        f"{tf_block('M15')}\n"
+        f"Tổng cộng (quy đổi toàn lệnh): {fmt_pips(total_points)} Pips ({total_points:+.3f})"
     )
     enqueue(conn, text)
     save_meta(conn, summary_key, now.isoformat())
 
 
 def run_cycle():
-    frame = fetch_bars()
-    signal, reason = find_signal(frame)
+    m5_frame = fetch_bars()
+    m15_frame = build_m15_frame(m5_frame)
+
+    sig_m5, reason_m5 = evaluate_timeframe(m5_frame, "M5")
+    sig_m15, reason_m15 = evaluate_timeframe(m15_frame, "M15")
 
     with db(write=True) as conn:
-        current = active_trade(conn)
-        if current is not None:
-            detail = monitor_trade(conn, current, frame)
-        elif signal is not None and not frame.empty:
-            detail = open_trade(conn, frame.index[-1], signal)
+        open_m5 = active_trade_by_tf(conn, "M5")
+        if open_m5 is not None:
+            detail_m5 = monitor_trade(conn, open_m5, m5_frame)
+        elif sig_m5 is not None:
+            detail_m5 = open_trade(conn, sig_m5)
         else:
-            detail = reason or "Không có tín hiệu mới."
+            detail_m5 = reason_m5
+
+        open_m15 = active_trade_by_tf(conn, "M15")
+        if open_m15 is not None:
+            detail_m15 = monitor_trade(conn, open_m15, m15_frame)
+        elif sig_m15 is not None:
+            detail_m15 = open_trade(conn, sig_m15)
+        else:
+            detail_m15 = reason_m15
 
         maybe_send_daily_summary(conn)
 
-        last_price_txt = f" | Giá: {float(frame['Close'].iloc[-1]):.3f}" if frame is not None and not frame.empty else ""
+        last_price_txt = f" | Giá: {float(m5_frame['Close'].iloc[-1]):.3f}" if m5_frame is not None and not m5_frame.empty else ""
         scan_ts = int(time.time())
         scan_text = (
             f"📡 QUÉT {SYMBOL}{last_price_txt} ({BOT_LABEL})\n"
             f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}\n"
-            f"Trạng thái: {detail}"
+            f"1) {detail_m5}\n"
+            f"2) {detail_m15}"
         )
         save_meta(conn, "latest_scan_text", scan_text)
         save_meta(conn, "latest_scan_at", str(scan_ts))
@@ -873,7 +850,7 @@ start_background_worker()
 @app.get("/health")
 def health():
     with db() as conn:
-        open_row = active_trade(conn)
+        open_rows = all_open_trades(conn)
         latest_scan = meta(conn, "latest_scan_text", "Chưa có dữ liệu quét.")
         outbox_count = conn.execute("SELECT COUNT(*) FROM telegram_outbox").fetchone()[0]
 
@@ -883,7 +860,11 @@ def health():
         "symbol": SYMBOL,
         "offset": OFFSET,
         "revision": REVISION[:12],
-        "has_open_trade": open_row is not None,
+        "open_trades": [
+            {"id": r["id"], "timeframe": r["timeframe"], "side": r["side"], "entry": r["entry"]}
+            for r in open_rows
+        ],
+        "has_open_trade": len(open_rows) > 0,
         "outbox_pending": outbox_count,
         "latest_scan": latest_scan,
     })
