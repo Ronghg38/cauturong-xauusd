@@ -66,8 +66,14 @@ BACKGROUND = flag("RUN_BACKGROUND", "1")
 COMMANDS = flag("TELEGRAM_COMMANDS", "1")
 BREAKOUT = flag("ENABLE_BREAKOUT", "1")
 MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.02", 0.0, 2.0)
-POLL = env_int("POLL_SECONDS", 30, 10, 3600)
-TIMEOUT = env_int("REQUEST_TIMEOUT", 10, 2, 60)
+
+MAX_SL_ATR_M5 = env_float("MAX_SL_ATR_M5", "1.35", 0.4, 5.0)
+MAX_SL_ATR_M15 = env_float("MAX_SL_ATR_M15", "1.15", 0.4, 5.0)
+MAX_SL_POINTS_M5 = env_float("MAX_SL_POINTS_M5", "4.50", 0.5, 50.0)
+MAX_SL_POINTS_M15 = env_float("MAX_SL_POINTS_M15", "6.50", 0.5, 80.0)
+
+POLL = env_int("POLL_SECONDS", 15, 5, 3600)
+TIMEOUT = env_int("REQUEST_TIMEOUT", 8, 2, 60)
 MAX_AGE = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
 STATUS_MIN = env_int("TELEGRAM_STATUS_MINUTES", 0, 0, 1440)
 SUMMARY_HOUR = env_int("DAILY_SUMMARY_HOUR", 21, 0, 23)
@@ -82,7 +88,7 @@ UTC = timezone.utc
 VN = timezone(timedelta(hours=7))
 M5 = pd.Timedelta(minutes=5)
 M15 = pd.Timedelta(minutes=15)
-GRACE = pd.Timedelta(seconds=3)
+GRACE = pd.Timedelta(seconds=1)
 FIELDS = ("Open", "High", "Low", "Close")
 
 REVISION = (
@@ -223,7 +229,7 @@ def telegram(method, payload):
         response = requests.post(
             f"https://api.telegram.org/bot{TOKEN}/{method}",
             json=payload,
-            timeout=(5, TIMEOUT),
+            timeout=(4, TIMEOUT),
             allow_redirects=False,
         )
         code = response.status_code
@@ -245,7 +251,7 @@ def telegram(method, payload):
         return None, 0, type(exc).__name__
 
 
-def flush_outbox(limit=10):
+def flush_outbox(limit=15):
     if not telegram_ready():
         return
 
@@ -266,7 +272,7 @@ def flush_outbox(limit=10):
                 conn.execute("DELETE FROM telegram_outbox WHERE id=?", (row["id"],))
             else:
                 attempts = row["attempts"] + 1
-                backoff = min(900, 15 * 2 ** min(attempts - 1, 6))
+                backoff = min(900, 10 * 2 ** min(attempts - 1, 6))
                 conn.execute("""
                     UPDATE telegram_outbox SET attempts=?,next_attempt_at=? WHERE id=?
                 """, (attempts, int(time.time()) + max(delay, backoff), row["id"]))
@@ -286,9 +292,10 @@ def queue_deploy_notice():
             return
         text = (
             f"© {BOT_LABEL} BOT\n"
-            "✅ ĐÃ CẬP NHẬT MẪU TIN & TÁCH KHUNG M5 / M15\n"
+            "✅ ĐÃ CẬP NHẬT TỐC ĐỘ BÁO LỆNH & M5/M15\n"
             f"Cặp: {DISPLAY_PAIR} ({SYMBOL}, offset {OFFSET:+.2f})\n"
-            f"Phiên bản: {REVISION[:12]} | Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}"
+            f"Nhịp quét: {POLL}s | Phiên bản: {REVISION[:12]}\n"
+            f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}"
         )
         if COMMANDS and CHAT_ID.lstrip("-").isdigit():
             text += "\nGõ /check để xem kết quả quét M5 và M15 gần nhất."
@@ -325,7 +332,7 @@ def poll_commands():
                 log.warning("Không gỡ được webhook: %s", delete_error)
             else:
                 log.warning("Không có webhook. Kiểm tra bot khác đang đọc lệnh Telegram.")
-        return max(15, delay)
+        return max(10, delay)
 
     updates = data.get("result") or []
     if not updates:
@@ -346,7 +353,7 @@ def poll_commands():
             if command in {"/check", "/status"}:
                 text = meta(conn, "latest_scan_text", "📡 Chưa có kết quả quét.")
                 stamp = int(meta(conn, "latest_scan_at", "0"))
-                if stamp and time.time() - stamp > max(120, 2 * POLL):
+                if stamp and time.time() - stamp > max(90, 2 * POLL):
                     text += "\n⚠️ Đây là kết quả cũ; bot chưa hoàn tất lần quét mới."
                 enqueue(conn, text)
                 replied = True
@@ -377,7 +384,7 @@ def fetch_bars():
                 f"https://{host}/v8/finance/chart/{quote(SYMBOL, safe='')}",
                 params={"range": "5d", "interval": "5m"},
                 headers={"User-Agent": "Mozilla/5.0"},
-                timeout=(5, TIMEOUT),
+                timeout=(4, TIMEOUT),
             )
             response.raise_for_status()
             result = response.json()["chart"]["result"][0]
@@ -399,7 +406,7 @@ def fetch_bars():
                 if best.empty or (frame.index[-1], len(frame)) > (best.index[-1], len(best)):
                     best = frame
                 age = cutoff + GRACE - frame.index[-1]
-                if age <= pd.Timedelta(minutes=MAX_AGE) and len(frame) >= 180:
+                if age <= pd.Timedelta(minutes=MAX_AGE) and len(frame) >= 50:
                     return frame
         except (requests.RequestException, KeyError, IndexError, TypeError,
                 ValueError, AttributeError) as exc:
@@ -445,12 +452,14 @@ def calc_atr_series(bars):
 
 
 def evaluate_timeframe(bars, tf):
-    """Đánh giá tín hiệu độc lập cho khung M5 hoặc M15 (EMA9 / EMA20 + độ dốc ATR)."""
+    """Đánh giá tín hiệu độc lập cho khung M5 hoặc M15 (EMA9 / EMA20 + độ dốc ATR + SL gọn)."""
     is_m5 = tf == "M5"
     duration = M5 if is_m5 else M15
-    min_bars = 180 if is_m5 else 50
+    min_bars = 50
     fast_mode = flag("ENABLE_FAST_M5", "1") if is_m5 else flag("ENABLE_FAST_M15", "1")
     zone_len = 5 if fast_mode else 7
+    max_sl_atr = MAX_SL_ATR_M5 if is_m5 else MAX_SL_ATR_M15
+    max_sl_points = MAX_SL_POINTS_M5 if is_m5 else MAX_SL_POINTS_M15
 
     if bars is None or len(bars) < min_bars:
         count = 0 if bars is None else len(bars)
@@ -531,11 +540,14 @@ def evaluate_timeframe(bars, tf):
     if not pullback and not breakout:
         return None, f"[{tf}] Xu hướng {'TĂNG' if sign == 1 else 'GIẢM'} dốc đạt, chờ hồi EMA9/EMA20 hoặc phá vùng."
 
-    structure = float(low.iloc[-4:].min() if sign == 1 else high.iloc[-4:].max())
-    stop = structure - sign * 0.15 * atr
-    risk = max(0.8 * atr, sign * (entry - stop))
-    if not math.isfinite(risk) or risk > 2.2 * atr:
-        return None, f"[{tf}] SL xa hơn 2.2 ATR, bỏ qua."
+    lookback = 3 if is_m5 else 2
+    structure = float(low.iloc[-lookback:].min() if sign == 1 else high.iloc[-lookback:].max())
+    stop = structure - sign * 0.10 * atr
+    raw_risk = max(0.75 * atr, sign * (entry - stop))
+    if not math.isfinite(raw_risk) or raw_risk <= 0:
+        return None, f"[{tf}] Khoảng cách SL không hợp lệ, bỏ qua."
+
+    risk = min(raw_risk, max_sl_atr * atr, max_sl_points)
 
     setup = "HỒI EMA9/EMA20 DỐC" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
     return {
