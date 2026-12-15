@@ -57,7 +57,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7F
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-OFFSET = float(os.getenv("GOLD_OFFSET", "-22.5"))
+OFFSET = float(os.getenv("GOLD_OFFSET", "-14.0"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
@@ -656,24 +656,22 @@ def monitor_trade(conn, trade, frame):
     sl = float(trade["sl"])
     tp1 = float(trade["tp1"])
     tp2 = float(trade["tp2"])
-    tp3 = float(trade["tp3"])
     tp1_hit = int(trade["tp1_hit"])
     tp2_hit = int(trade["tp2_hit"])
     be_moved = int(trade["be_moved"])
     trade_id = f"{int(trade['id']):03d}"
 
     tp1_delta = sign * (tp1 - entry)
-    tp2_delta = sign * (tp2 - entry)
 
     status_notes = []
 
-    def finalize_trade(exit_price, reason_label, bar_ts, tp3_flag=0):
+    def finalize_trade(exit_price, reason_label, bar_ts, tp2_flag=0):
         rem_delta = sign * (exit_price - entry)
         total_eq_delta = (0.5 * rem_delta) if tp1_hit else rem_delta
         if tp1_hit:
             total_eq_delta += 0.5 * tp1_delta
 
-        outcome = "TP3" if tp3_flag else ("BE" if abs(total_eq_delta) <= 1e-9 else ("TP1+SL" if total_eq_delta > 0 else "SL"))
+        outcome = "TP2" if tp2_flag else ("BE" if abs(total_eq_delta) <= 1e-9 else ("TP1+SL" if total_eq_delta > 0 else "SL"))
         closed_at = now_vn().isoformat()
         conn.execute("""
             UPDATE trades
@@ -681,7 +679,7 @@ def monitor_trade(conn, trade, frame):
                 sl=?,
                 tp1_hit=?,
                 tp2_hit=?,
-                tp3_hit=?,
+                tp3_hit=0,
                 be_moved=?,
                 last_checked_bar=?,
                 closed_at=?,
@@ -690,7 +688,7 @@ def monitor_trade(conn, trade, frame):
                 points=?
             WHERE id=?
         """, (
-            sl, tp1_hit, tp2_hit, tp3_flag,
+            sl, tp1_hit, tp2_flag,
             be_moved, bar_ts.isoformat(), closed_at,
             exit_price, outcome, total_eq_delta, trade["id"]
         ))
@@ -722,7 +720,7 @@ def monitor_trade(conn, trade, frame):
         sl_hit = (low <= sl) if sign == 1 else (high >= sl)
         if sl_hit:
             reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
-            finalize_trade(sl, reason_label, bar_ts, tp3_flag=0)
+            finalize_trade(sl, reason_label, bar_ts, tp2_flag=0)
             return f"Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.3f}."
 
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
@@ -749,19 +747,9 @@ def monitor_trade(conn, trade, frame):
                 status_notes.append(f"Dời SL hòa vốn {sl:.3f}.")
 
         tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
-        if tp2_reached and not tp2_hit:
-            tp2_hit = 1
-            status_notes.append(f"Chạm TP2 ({tp2:.3f}).")
-            enqueue(conn, (
-                f"🚀 CHẠM TP2\n"
-                f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
-                f"Giá TP2: {tp2:.3f} ({fmt_pips(tp2_delta)} Pips)"
-            ))
-
-        tp3_reached = (high >= tp3) if sign == 1 else (low <= tp3)
-        if tp3_reached:
-            finalize_trade(tp3, "Đạt mục tiêu TP3", bar_ts, tp3_flag=1)
-            return f"Lệnh #{trade_id} đạt TP3 tại {tp3:.3f} và đóng hoàn toàn."
+        if tp2_reached:
+            finalize_trade(tp2, "Đạt mục tiêu TP2", bar_ts, tp2_flag=1)
+            return f"Lệnh #{trade_id} đạt TP2 tại {tp2:.3f} và đóng hoàn toàn."
 
     conn.execute("""
         UPDATE trades
