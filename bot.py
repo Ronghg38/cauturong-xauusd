@@ -57,7 +57,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7F
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-OFFSET = float(os.getenv("GOLD_OFFSET", "-14.0"))
+OFFSET = float(os.getenv("GOLD_OFFSET", "-22.5"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
