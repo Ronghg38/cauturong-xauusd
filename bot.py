@@ -57,7 +57,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7F
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-OFFSET = float(os.getenv("GOLD_OFFSET", "-9.5"))
+OFFSET = float(os.getenv("GOLD_OFFSET", "-14.0"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
@@ -109,6 +109,11 @@ def vn_side(side):
 
 def pips(delta):
     return delta / PIP_SIZE
+
+
+def fmt_pips(delta):
+    val = pips(delta)
+    return "+0.0" if abs(val) < 0.05 else f"{val:+.1f}"
 
 
 # ==================== SQLITE ====================
@@ -639,6 +644,7 @@ def monitor_trade(conn, trade, frame):
         return f"Đang theo dõi lệnh #{trade['id']:03d} (chờ nến M5 đóng mới)."
 
     side = trade["side"]
+    side_vn = vn_side(side)
     sign = 1 if side == "BUY" else -1
     entry = float(trade["entry"])
     sl = float(trade["sl"])
@@ -650,10 +656,20 @@ def monitor_trade(conn, trade, frame):
     be_moved = int(trade["be_moved"])
     trade_id = f"{int(trade['id']):03d}"
 
+    tp1_delta = sign * (tp1 - entry)
+    tp2_delta = sign * (tp2 - entry)
+    tp3_delta = sign * (tp3 - entry)
+    tp1_eq_delta = 0.5 * tp1_delta if tp1_hit else 0.0
+
     status_notes = []
 
-    def close_trade(exit_price, outcome, bar_ts):
-        raw_points = sign * (exit_price - entry)
+    def finalize_trade(exit_price, reason_label, bar_ts, tp3_flag=0):
+        rem_delta = sign * (exit_price - entry)
+        total_eq_delta = (0.5 * rem_delta) if tp1_hit else rem_delta
+        if tp1_hit:
+            total_eq_delta += 0.5 * tp1_delta
+
+        outcome = "TP3" if tp3_flag else ("BE" if abs(total_eq_delta) <= 1e-9 else ("TP1+SL" if total_eq_delta > 0 else "SL"))
         closed_at = now_vn().isoformat()
         conn.execute("""
             UPDATE trades
@@ -670,16 +686,26 @@ def monitor_trade(conn, trade, frame):
                 points=?
             WHERE id=?
         """, (
-            sl, tp1_hit, tp2_hit, 1 if outcome == "TP3" else 0,
+            sl, tp1_hit, tp2_hit, tp3_flag,
             be_moved, bar_ts.isoformat(), closed_at,
-            exit_price, outcome, raw_points, trade["id"]
+            exit_price, outcome, total_eq_delta, trade["id"]
         ))
+
+        badge = "🟢 LÃI" if total_eq_delta > 1e-9 else ("⚪ HÒA" if abs(total_eq_delta) <= 1e-9 else "🔴 LỖ")
+        if tp1_hit:
+            tp1_line = f"TP1 (chốt 50%): {fmt_pips(0.5 * tp1_delta)} Pips"
+            rem_line = f"Phần còn lại (50%): {fmt_pips(0.5 * rem_delta)} Pips"
+        else:
+            tp1_line = "TP1: Chưa chốt (0.0 Pips)"
+            rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta)} Pips"
+
         enqueue(conn, (
-            f"🏁 ĐÓNG LỆNH {vn_side(side)} ({BOT_LABEL})\n"
+            f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn}\n"
             f"Cặp: {SYMBOL} | m5 ID: {trade_id}\n"
-            f"Kết quả: {outcome} ({pips(raw_points):+.1f} pip)\n"
-            f"Entry: {entry:.3f} -> Exit: {exit_price:.3f}\n"
-            f"Nến đóng: {(bar_ts + M5).tz_convert(VN):%H:%M %d/%m} (VN)"
+            f"Lý do: 🛑 {reason_label}\n"
+            f"{tp1_line}\n"
+            f"{rem_line}\n"
+            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta)} Pips (quy đổi toàn lệnh)"
         ))
 
     latest_bar_ts = last_checked
@@ -691,38 +717,48 @@ def monitor_trade(conn, trade, frame):
 
         sl_hit = (low <= sl) if sign == 1 else (high >= sl)
         if sl_hit:
-            outcome = "BE" if (be_moved and abs(sl - entry) <= 1e-9) else "SL"
-            close_trade(sl, outcome, bar_ts)
-            return f"Lệnh #{trade_id} đóng {outcome} tại {sl:.3f}."
+            reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
+            finalize_trade(sl, reason_label, bar_ts, tp3_flag=0)
+            return f"Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.3f}."
 
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
         if tp1_reached and not tp1_hit:
             tp1_hit = 1
+            tp1_eq_delta = 0.5 * tp1_delta
+            enqueue(conn, (
+                f"🎯 CHỐT LÃI TP1\n"
+                f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
+                f"Giá TP1: {tp1:.3f}\n"
+                f"Chốt 50%: {fmt_pips(tp1_delta)} Pips\n"
+                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_eq_delta)} Pips\n"
+                f"Phần còn lại 50% tiếp tục theo SL/TP2."
+            ))
+            status_notes.append(f"Chốt 50% TP1 ({tp1:.3f}).")
+
             if not be_moved:
                 sl = entry
                 be_moved = 1
-            status_notes.append(f"Chạm TP1 ({tp1:.3f}), dời SL về hòa vốn {entry:.3f}.")
-            enqueue(conn, (
-                f"🎯 CHẠM TP1 - DỜI HÒA VỐN ({BOT_LABEL})\n"
-                f"Cặp: {SYMBOL} | m5 ID: {trade_id}\n"
-                f"TP1: {tp1:.3f} ({pips(sign * (tp1 - entry)):+.1f} pip)\n"
-                f"SL mới (BE): {sl:.3f}"
-            ))
+                enqueue(conn, (
+                    f"🛡️ DỜI SL HÒA VỐN\n"
+                    f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
+                    f"SL mới: {sl:.3f} — Phần còn lại đã khóa rủi ro."
+                ))
+                status_notes.append(f"Dời SL hòa vốn {sl:.3f}.")
 
         tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
         if tp2_reached and not tp2_hit:
             tp2_hit = 1
             status_notes.append(f"Chạm TP2 ({tp2:.3f}).")
             enqueue(conn, (
-                f"🚀 CHẠM TP2 ({BOT_LABEL})\n"
-                f"Cặp: {SYMBOL} | m5 ID: {trade_id}\n"
-                f"TP2: {tp2:.3f} ({pips(sign * (tp2 - entry)):+.1f} pip)"
+                f"🚀 CHẠM TP2\n"
+                f"Lệnh: {side_vn} {SYMBOL} | m5 ID: {trade_id}\n"
+                f"Giá TP2: {tp2:.3f} ({fmt_pips(tp2_delta)} Pips)"
             ))
 
         tp3_reached = (high >= tp3) if sign == 1 else (low <= tp3)
         if tp3_reached:
-            close_trade(tp3, "TP3", bar_ts)
-            return f"Lệnh #{trade_id} đạt TP3 tại {tp3:.3f} và đóng lệnh."
+            finalize_trade(tp3, "Đạt mục tiêu TP3", bar_ts, tp3_flag=1)
+            return f"Lệnh #{trade_id} đạt TP3 tại {tp3:.3f} và đóng hoàn toàn."
 
     conn.execute("""
         UPDATE trades
@@ -732,7 +768,7 @@ def monitor_trade(conn, trade, frame):
 
     if status_notes:
         return f"Lệnh #{trade_id}: " + " ".join(status_notes)
-    return f"Đang mở lệnh {vn_side(side)} #{trade_id} (Entry {entry:.3f}, SL {sl:.3f})."
+    return f"Đang mở lệnh {side_vn} #{trade_id} (Entry {entry:.3f}, SL {sl:.3f})."
 
 
 # ==================== TỔNG KẾT NGÀY & VÒNG LẶP CHÍNH ====================
@@ -759,9 +795,9 @@ def maybe_send_daily_summary(conn):
     total = len(rows)
     closed_rows = [r for r in rows if r["status"] == "CLOSED"]
     open_rows = [r for r in rows if r["status"] == "OPEN"]
-    wins = sum(1 for r in closed_rows if (r["points"] or 0.0) > 0)
-    losses = sum(1 for r in closed_rows if (r["points"] or 0.0) < 0)
-    be_count = sum(1 for r in closed_rows if (r["points"] or 0.0) == 0)
+    wins = sum(1 for r in closed_rows if (r["points"] or 0.0) > 1e-9)
+    losses = sum(1 for r in closed_rows if (r["points"] or 0.0) < -1e-9)
+    be_count = len(closed_rows) - wins - losses
     total_points = sum(float(r["points"] or 0.0) for r in closed_rows)
 
     text = (
@@ -769,7 +805,7 @@ def maybe_send_daily_summary(conn):
         f"Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | M5/M15 (EMA9/EMA20)\n"
         f"Tổng lệnh mở: {total} | Đã đóng: {len(closed_rows)} | Đang mở: {len(open_rows)}\n"
         f"Thắng/Hòa/Thua: {wins}/{be_count}/{losses}\n"
-        f"Tổng biến động: {pips(total_points):+.1f} pip ({total_points:+.3f})"
+        f"Tổng biến động (quy đổi toàn lệnh): {fmt_pips(total_points)} Pips ({total_points:+.3f})"
     )
     enqueue(conn, text)
     save_meta(conn, summary_key, now.isoformat())
