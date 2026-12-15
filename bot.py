@@ -55,8 +55,9 @@ def env_float(name, default, minimum, maximum):
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
-BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CẬU TƯ RONG"
+BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CAUTURONG"
 SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
+DISPLAY_PAIR = os.getenv("DISPLAY_SYMBOL", "XAUUSD").strip() or SYMBOL
 OFFSET = float(os.getenv("GOLD_OFFSET", "-21.5"))
 PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
@@ -91,7 +92,7 @@ REVISION = (
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-log = logging.getLogger("gold_m5_m15")
+log = logging.getLogger("cauturong_bot")
 app = Flask(__name__)
 
 
@@ -284,11 +285,10 @@ def queue_deploy_notice():
         if meta(conn, key):
             return
         text = (
-            "✅ BOT ĐÃ CẬP NHẬT CODE (M5 & M15 RIÊNG BIỆT)\n"
-            f"Bot: {BOT_LABEL}\nPhiên bản: {REVISION[:12]}\n"
-            f"Đang theo dõi: {SYMBOL} (offset {OFFSET:+.3f}) | M5 riêng & M15 riêng\n"
-            f"Giờ Việt Nam: {now_vn():%H:%M:%S %d/%m/%Y}\n"
-            "Chế độ: tín hiệu và theo dõi mô phỏng."
+            f"© {BOT_LABEL} BOT\n"
+            "✅ ĐÃ CẬP NHẬT MẪU TIN & TÁCH KHUNG M5 / M15\n"
+            f"Cặp: {DISPLAY_PAIR} ({SYMBOL}, offset {OFFSET:+.2f})\n"
+            f"Phiên bản: {REVISION[:12]} | Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}"
         )
         if COMMANDS and CHAT_ID.lstrip("-").isdigit():
             text += "\nGõ /check để xem kết quả quét M5 và M15 gần nhất."
@@ -353,7 +353,7 @@ def poll_commands():
             elif command == "/start":
                 enqueue(
                     conn,
-                    "✅ Bot đang nhận lệnh. Gõ /check để xem trạng thái M5 và M15."
+                    f"✅ {BOT_LABEL} BOT đang nhận lệnh. Gõ /check để xem trạng thái M5 và M15."
                 )
                 replied = True
 
@@ -552,7 +552,11 @@ def evaluate_timeframe(bars, tf):
     }, ""
 
 
-# ==================== MỞ VÀ THEO DÕI LỆNH THEO KHUNG ====================
+# ==================== MỞ VÀ THEO DÕI LỆNH (MẪU TIN CAUTURONG) ====================
+
+def tf_tag(tf):
+    return tf.lower()
+
 
 def open_trade(conn, signal):
     tf = signal["timeframe"]
@@ -581,22 +585,20 @@ def open_trade(conn, signal):
           ts, ts, opened.isoformat()))
     trade_id = f"{row.lastrowid:03d}"
     save_meta(conn, key, ts)
-    raw_entry = entry - OFFSET
+
     enqueue(conn, (
-        f"🔥 MỞ LỆNH {vn_side(side)} [{tf}] ({BOT_LABEL})\n"
-        f"Khung: {tf} | Cặp: {SYMBOL} (offset {OFFSET:+.3f}) | ID: {trade_id}\n"
-        f"Entry: {entry:.3f} (gốc {raw_entry:.3f})\n"
-        f"SL: {sl:.3f} | TP1: {tp1:.3f} | TP2: {tp2:.3f}\n"
-        f"Thiết lập: [{tf}] {signal['setup']}\n"
-        f"Nến {tf} đóng: {signal['bar_close_time'].tz_convert(VN):%H:%M %d/%m} (VN)\n"
-        "Tín hiệu mô phỏng."
+        f"🔥 LỆNH {vn_side(side)} [{tf}] (© {BOT_LABEL})\n"
+        f"Cặp: {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
+        f"Entry: {entry:.2f}\n"
+        f"SL: {sl:.2f}\n"
+        f"TP1: {tp1:.2f}\n"
+        f"TP2: {tp2:.2f}"
     ))
     return f"[{tf}] Mở lệnh {vn_side(side)} ID {trade_id}: {signal['setup']}."
 
 
 def monitor_trade(conn, trade, bars):
     tf = trade["timeframe"]
-    duration = M5 if tf == "M5" else M15
 
     if trade["symbol"] != SYMBOL or trade["price_offset"] != OFFSET:
         return f"[{tf}] Bỏ qua lệnh #{trade['id']:03d} (khác cấu hình symbol/offset hiện tại)."
@@ -661,13 +663,13 @@ def monitor_trade(conn, trade, bars):
             rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta)} Pips"
 
         enqueue(conn, (
+            f"© {BOT_LABEL} BOT\n"
             f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn} [{tf}]\n"
-            f"Khung: {tf} | Cặp: {SYMBOL} | ID: {trade_id}\n"
+            f"Cặp: {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
             f"Lý do: 🛑 {reason_label}\n"
             f"{tp1_line}\n"
             f"{rem_line}\n"
-            f"TỔNG LÃI/LỖ ID {trade_id} [{tf}]: {badge} {fmt_pips(total_eq_delta)} Pips (quy đổi toàn lệnh)\n"
-            f"Nến {tf} đóng: {(bar_ts + duration).tz_convert(VN):%H:%M %d/%m} (VN)"
+            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta)} Pips"
         ))
 
     latest_bar_ts = last_checked
@@ -681,35 +683,35 @@ def monitor_trade(conn, trade, bars):
         if sl_hit:
             reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
             finalize_trade(sl, reason_label, bar_ts, tp2_flag=0)
-            return f"[{tf}] Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.3f}."
+            return f"[{tf}] Lệnh #{trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.2f}."
 
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
         if tp1_reached and not tp1_hit:
             tp1_hit = 1
             enqueue(conn, (
                 f"🎯 CHỐT LÃI TP1 [{tf}]\n"
-                f"Khung: {tf} | Lệnh: {side_vn} {SYMBOL} | ID: {trade_id}\n"
-                f"Giá TP1: {tp1:.3f}\n"
+                f"Lệnh: {side_vn} {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
+                f"Giá TP1: {tp1:.2f}\n"
                 f"Chốt 50%: {fmt_pips(tp1_delta)} Pips\n"
                 f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta)} Pips\n"
                 f"Phần còn lại 50% tiếp tục theo SL/TP2."
             ))
-            status_notes.append(f"Chốt 50% TP1 ({tp1:.3f}).")
+            status_notes.append(f"Chốt 50% TP1 ({tp1:.2f}).")
 
             if not be_moved:
                 sl = entry
                 be_moved = 1
                 enqueue(conn, (
                     f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
-                    f"Khung: {tf} | Lệnh: {side_vn} {SYMBOL} | ID: {trade_id}\n"
-                    f"SL mới: {sl:.3f} — Phần còn lại đã khóa rủi ro."
+                    f"Lệnh: {side_vn} {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
+                    f"Anh em đã an toàn, gồng lãi thoải mái nhé!"
                 ))
-                status_notes.append(f"Dời SL hòa vốn {sl:.3f}.")
+                status_notes.append(f"Dời SL hòa vốn {sl:.2f}.")
 
         tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
         if tp2_reached:
             finalize_trade(tp2, "Đạt mục tiêu TP2", bar_ts, tp2_flag=1)
-            return f"[{tf}] Lệnh #{trade_id} đạt TP2 tại {tp2:.3f} và đóng hoàn toàn."
+            return f"[{tf}] Lệnh #{trade_id} đạt TP2 tại {tp2:.2f} và đóng hoàn toàn."
 
     conn.execute("""
         UPDATE trades
@@ -719,7 +721,7 @@ def monitor_trade(conn, trade, bars):
 
     if status_notes:
         return f"[{tf}] Lệnh #{trade_id}: " + " ".join(status_notes)
-    return f"[{tf}] Đang mở lệnh {side_vn} #{trade_id} (Entry {entry:.3f}, SL {sl:.3f})."
+    return f"[{tf}] Đang mở lệnh {side_vn} #{trade_id} (Entry {entry:.2f}, SL {sl:.2f})."
 
 
 # ==================== TỔNG KẾT NGÀY & VÒNG LẶP CHÍNH ====================
@@ -758,11 +760,12 @@ def maybe_send_daily_summary(conn):
 
     total_points = sum(float(r["points"] or 0.0) for r in rows if r["status"] == "CLOSED")
     text = (
-        f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y} ({BOT_LABEL})\n"
-        f"Cặp: {SYMBOL} (offset {OFFSET:+.3f})\n"
+        f"© {BOT_LABEL} BOT\n"
+        f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y}\n"
+        f"Cặp: {DISPLAY_PAIR} ({SYMBOL}, offset {OFFSET:+.2f})\n"
         f"{tf_block('M5')}\n"
         f"{tf_block('M15')}\n"
-        f"Tổng cộng (quy đổi toàn lệnh): {fmt_pips(total_points)} Pips ({total_points:+.3f})"
+        f"Tổng cộng: {fmt_pips(total_points)} Pips"
     )
     enqueue(conn, text)
     save_meta(conn, summary_key, now.isoformat())
@@ -794,10 +797,10 @@ def run_cycle():
 
         maybe_send_daily_summary(conn)
 
-        last_price_txt = f" | Giá: {float(m5_frame['Close'].iloc[-1]):.3f}" if m5_frame is not None and not m5_frame.empty else ""
+        last_price_txt = f" | Giá: {float(m5_frame['Close'].iloc[-1]):.2f}" if m5_frame is not None and not m5_frame.empty else ""
         scan_ts = int(time.time())
         scan_text = (
-            f"📡 QUÉT {SYMBOL}{last_price_txt} ({BOT_LABEL})\n"
+            f"📡 QUÉT {DISPLAY_PAIR}{last_price_txt} (© {BOT_LABEL})\n"
             f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}\n"
             f"1) {detail_m5}\n"
             f"2) {detail_m15}"
@@ -858,6 +861,7 @@ def health():
         "ok": True,
         "bot": BOT_LABEL,
         "symbol": SYMBOL,
+        "display_symbol": DISPLAY_PAIR,
         "offset": OFFSET,
         "revision": REVISION[:12],
         "open_trades": [
