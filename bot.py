@@ -65,7 +65,7 @@ BACKGROUND = flag("RUN_BACKGROUND", "1")
 COMMANDS = flag("TELEGRAM_COMMANDS", "1")
 BREAKOUT = flag("ENABLE_BREAKOUT", "1")
 MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.02", 0.0, 2.0)
-POLL = env_int("POLL_SECONDS", 60, 15, 3600)
+POLL = env_int("POLL_SECONDS", 30, 10, 3600)
 TIMEOUT = env_int("REQUEST_TIMEOUT", 10, 2, 60)
 MAX_AGE = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
 STATUS_MIN = env_int("TELEGRAM_STATUS_MINUTES", 0, 0, 1440)
@@ -81,7 +81,7 @@ UTC = timezone.utc
 VN = timezone(timedelta(hours=7))
 M5 = pd.Timedelta(minutes=5)
 M15 = pd.Timedelta(minutes=15)
-GRACE = pd.Timedelta(seconds=10)
+GRACE = pd.Timedelta(seconds=3)
 FIELDS = ("Open", "High", "Low", "Close")
 
 REVISION = (
@@ -244,7 +244,7 @@ def telegram(method, payload):
         return None, 0, type(exc).__name__
 
 
-def flush_outbox(limit=6):
+def flush_outbox(limit=10):
     if not telegram_ready():
         return
 
