@@ -329,27 +329,23 @@ def format_tf_id(trade):
 
 def build_quick_stats(conn):
     today_str = now_vn().date().isoformat()
-    all_rows = conn.execute("SELECT * FROM trades ORDER BY id ASC").fetchall()
-    today_rows = [r for r in all_rows if r["trade_date"] == today_str]
+    today_rows = conn.execute(
+        "SELECT * FROM trades WHERE trade_date=? ORDER BY id ASC",
+        (today_str,),
+    ).fetchall()
 
-    def tf_stats(rows, asset_key, tf):
-        sub = [r for r in rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
+    def tf_summary(asset_key, tf):
+        sub = [r for r in today_rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
         closed = [r for r in sub if r["status"] == "CLOSED"]
-        open_cnt = sum(1 for r in sub if r["status"] == "OPEN")
         wins = sum(1 for r in closed if (r["points"] or 0.0) > 1e-9)
         losses = sum(1 for r in closed if (r["points"] or 0.0) < -1e-9)
-        be = len(closed) - wins - losses
         pts = sum(float(r["points"] or 0.0) for r in closed)
-        return len(sub), open_cnt, wins, be, losses, pts
-
-    n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
-    n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
-    n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
+        return len(sub), wins, losses, pts
 
     lines = [
         f"© {BOT_LABEL} BOT",
-        f"📈 THỐNG KÊ ({now_vn():%d/%m/%Y})",
-        f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]",
+        "📊 TỔNG KẾT NHANH",
+        f"{now_vn():%d/%m/%Y}",
     ]
 
     for cfg in asset_configs():
@@ -357,29 +353,20 @@ def build_quick_stats(conn):
         disp = cfg["display"]
         ps = cfg["pip_size"]
 
-        t5_c, t5_o, _, _, _, t5_p = tf_stats(today_rows, ak, "M5")
-        t15_c, t15_o, _, _, _, t15_p = tf_stats(today_rows, ak, "M15")
+        c5, w5, l5, p5 = tf_summary(ak, "M5")
+        c15, w15, l15, p15 = tf_summary(ak, "M15")
+        tot_pts = p5 + p15
 
-        a5_c, _, a5_w, a5_b, a5_l, a5_p = tf_stats(all_rows, ak, "M5")
-        a15_c, _, a15_w, a15_b, a15_l, a15_p = tf_stats(all_rows, ak, "M15")
+        lines.append("")
+        lines.append(f"Lệnh:{disp} | m5 {c5} (Win: {w5} | Loss: {l5})")
+        lines.append(f"Pips: {fmt_pips(p5, ps)}")
+        lines.append("")
+        lines.append(f"Lệnh:{disp} | m15 {c15} (Win: {w15} | Loss: {l15})")
+        lines.append(f"Pips: {fmt_pips(p15, ps)}")
+        lines.append(f"Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
 
-        today_pts = t5_p + t15_p
-        all_pts = a5_p + a15_p
-
-        lines.append(f"\n— {disp} —")
-        lines.append(
-            f"• M5 | Hôm nay: {t5_c}L (mở {t5_o}) {fmt_pips(t5_p, ps)} "
-            f"| Tổng: {a5_c}L W{a5_w}/B{a5_b}/L{a5_l} {fmt_pips(a5_p, ps)}"
-        )
-        lines.append(
-            f"• M15 | Hôm nay: {t15_c}L (mở {t15_o}) {fmt_pips(t15_p, ps)} "
-            f"| Tổng: {a15_c}L W{a15_w}/B{a15_b}/L{a15_l} {fmt_pips(a15_p, ps)}"
-        )
-        lines.append(
-            f"• Lãi/lỗ chốt: Hôm nay {fmt_pips(today_pts, ps)} | Tổng {fmt_pips(all_pts, ps)} Pips"
-        )
-
-    return "\n".join(lines)
+    return "\n".join(lines).strip()
+    
     
 
 
