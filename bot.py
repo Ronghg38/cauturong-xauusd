@@ -1099,17 +1099,18 @@ def health():
         open_rows = all_open_trades(conn)
         latest_scan = meta(conn, "latest_scan_text", "Chưa có dữ liệu quét.")
         outbox_count = conn.execute("SELECT COUNT(*) FROM telegram_outbox").fetchone()[0]
+        notify_state = {
+            "M5": notify_tf_enabled(conn, "M5"),
+            "M15": notify_tf_enabled(conn, "M15"),
+            "BTC": notify_asset_enabled(conn, "BTC"),
+        }
 
     return jsonify({
         "ok": True,
         "bot": BOT_LABEL,
         "assets": [c["display"] for c in asset_configs()],
         "revision": REVISION[:12],
-        "notify": {
-            "M5": notify_tf_enabled(conn, "M5"),
-            "M15": notify_tf_enabled(conn, "M15"),
-            "BTC": notify_asset_enabled(conn, "BTC"),
-        },
+        "notify": notify_state,
         "open_trades": [
             {
                 "id": r["id"],
