@@ -332,7 +332,7 @@ def build_quick_stats(conn):
     all_rows = conn.execute("SELECT * FROM trades ORDER BY id ASC").fetchall()
     today_rows = [r for r in all_rows if r["trade_date"] == today_str]
 
-    def summarize(rows, asset_key, tf):
+    def tf_stats(rows, asset_key, tf):
         sub = [r for r in rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
         closed = [r for r in sub if r["status"] == "CLOSED"]
         open_cnt = sum(1 for r in sub if r["status"] == "OPEN")
@@ -348,7 +348,7 @@ def build_quick_stats(conn):
 
     lines = [
         f"© {BOT_LABEL} BOT",
-        f"📈 THỐNG KÊ NHANH ({now_vn():%d/%m/%Y})",
+        f"📈 THỐNG KÊ ({now_vn():%d/%m/%Y})",
         f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]",
     ]
 
@@ -356,16 +356,31 @@ def build_quick_stats(conn):
         ak = cfg["key"]
         disp = cfg["display"]
         ps = cfg["pip_size"]
-        for label, src_rows in (("Hôm nay", today_rows), ("Lũy kế", all_rows)):
-            c5, o5, w5, b5, l5, p5 = summarize(src_rows, ak, "M5")
-            c15, o15, w15, b15, l15, p15 = summarize(src_rows, ak, "M15")
-            tot_pts = p5 + p15
-            lines.append(f"— {disp} ({label}) —")
-            lines.append(f"• M5: {c5} lệnh (mở {o5}) | W/BE/L {w5}/{b5}/{l5} | {fmt_pips(p5, ps)} Pips")
-            lines.append(f"• M15: {c15} lệnh (mở {o15}) | W/BE/L {w15}/{b15}/{l15} | {fmt_pips(p15, ps)} Pips")
-            lines.append(f"• Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
+
+        t5_c, t5_o, _, _, _, t5_p = tf_stats(today_rows, ak, "M5")
+        t15_c, t15_o, _, _, _, t15_p = tf_stats(today_rows, ak, "M15")
+
+        a5_c, _, a5_w, a5_b, a5_l, a5_p = tf_stats(all_rows, ak, "M5")
+        a15_c, _, a15_w, a15_b, a15_l, a15_p = tf_stats(all_rows, ak, "M15")
+
+        today_pts = t5_p + t15_p
+        all_pts = a5_p + a15_p
+
+        lines.append(f"\n— {disp} —")
+        lines.append(
+            f"• M5 | Hôm nay: {t5_c}L (mở {t5_o}) {fmt_pips(t5_p, ps)} "
+            f"| Tổng: {a5_c}L W{a5_w}/B{a5_b}/L{a5_l} {fmt_pips(a5_p, ps)}"
+        )
+        lines.append(
+            f"• M15 | Hôm nay: {t15_c}L (mở {t15_o}) {fmt_pips(t15_p, ps)} "
+            f"| Tổng: {a15_c}L W{a15_w}/B{a15_b}/L{a15_l} {fmt_pips(a15_p, ps)}"
+        )
+        lines.append(
+            f"• Lãi/lỗ chốt: Hôm nay {fmt_pips(today_pts, ps)} | Tổng {fmt_pips(all_pts, ps)} Pips"
+        )
 
     return "\n".join(lines)
+    
 
 
 # ==================== TELEGRAM ====================
