@@ -56,35 +56,45 @@ def env_float(name, default, minimum, maximum):
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CAUTURONG"
-SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
-DISPLAY_PAIR = os.getenv("DISPLAY_SYMBOL", "XAUUSD").strip() or SYMBOL
-OFFSET = float(os.getenv("GOLD_OFFSET", "-21.5"))
-PIP_SIZE = float(os.getenv("PIP_SIZE", "0.01"))
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
+
+GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
+GOLD_DISPLAY = os.getenv("DISPLAY_SYMBOL", "XAUUSD").strip() or GOLD_SYMBOL
+GOLD_OFFSET = env_float("GOLD_OFFSET", "-21.5", -100000.0, 100000.0)
+GOLD_PIP_SIZE = env_float("PIP_SIZE", "0.01", 1e-6, 1000.0)
+
+ENABLE_BTC = flag("ENABLE_BTC", "1")
+BTC_SYMBOL = os.getenv("BTC_SYMBOL", "BTC-USD").strip()
+BTC_DISPLAY = os.getenv("BTC_DISPLAY", "BTCUSDT").strip() or BTC_SYMBOL
+BTC_OFFSET = env_float("BTC_OFFSET", "0.0", -100000.0, 100000.0)
+BTC_PIP_SIZE = env_float("BTC_PIP_SIZE", "1.0", 1e-6, 10000.0)
 
 BACKGROUND = flag("RUN_BACKGROUND", "1")
 COMMANDS = flag("TELEGRAM_COMMANDS", "1")
 BREAKOUT = flag("ENABLE_BREAKOUT", "1")
 DEFAULT_NOTIFY_M5 = flag("NOTIFY_M5", "1")
 DEFAULT_NOTIFY_M15 = flag("NOTIFY_M15", "1")
+DEFAULT_NOTIFY_BTC = flag("NOTIFY_BTC", "1")
 
-MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.02", 0.0, 2.0)
+MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.045", 0.0, 2.0)
 MAX_SL_ATR_M5 = env_float("MAX_SL_ATR_M5", "1.35", 0.4, 5.0)
 MAX_SL_ATR_M15 = env_float("MAX_SL_ATR_M15", "1.15", 0.4, 5.0)
 MAX_SL_POINTS_M5 = env_float("MAX_SL_POINTS_M5", "4.50", 0.5, 50.0)
 MAX_SL_POINTS_M15 = env_float("MAX_SL_POINTS_M15", "6.50", 0.5, 80.0)
 
+MAX_SL_ATR_BTC_M5 = env_float("MAX_SL_ATR_BTC_M5", "1.35", 0.4, 5.0)
+MAX_SL_ATR_BTC_M15 = env_float("MAX_SL_ATR_BTC_M15", "1.15", 0.4, 5.0)
+MAX_SL_POINTS_BTC_M5 = env_float("MAX_SL_POINTS_BTC_M5", "800.0", 1.0, 50000.0)
+MAX_SL_POINTS_BTC_M15 = env_float("MAX_SL_POINTS_BTC_M15", "1500.0", 1.0, 100000.0)
+
 POLL = env_int("POLL_SECONDS", 15, 5, 3600)
 TIMEOUT = env_int("REQUEST_TIMEOUT", 8, 2, 60)
 MAX_AGE = env_int("MAX_SIGNAL_AGE_MINUTES", 10, 1, 120)
-STATUS_MIN = env_int("TELEGRAM_STATUS_MINUTES", 0, 0, 1440)
 SUMMARY_HOUR = env_int("DAILY_SUMMARY_HOUR", 21, 0, 23)
 SUMMARY_MIN = env_int("DAILY_SUMMARY_MINUTE", 0, 0, 59)
 
-if not SYMBOL or not math.isfinite(OFFSET):
-    raise ValueError("GOLD_SYMBOL hoặc GOLD_OFFSET không hợp lệ.")
-if not math.isfinite(PIP_SIZE) or PIP_SIZE <= 0:
-    raise ValueError("PIP_SIZE phải là số dương hữu hạn.")
+if not GOLD_SYMBOL:
+    raise ValueError("GOLD_SYMBOL không hợp lệ.")
 
 UTC = timezone.utc
 VN = timezone(timedelta(hours=7))
@@ -116,17 +126,50 @@ def vn_side(side):
     return "MUA" if side == "BUY" else "BÁN"
 
 
-def pips(delta):
-    return delta / PIP_SIZE
-
-
-def fmt_pips(delta):
-    val = pips(delta)
-    return "+0.0" if abs(val) < 0.05 else f"{val:+.1f}"
-
-
 def tf_tag(tf):
     return tf.lower()
+
+
+def fmt_price(val, asset_key):
+    if asset_key == "BTC":
+        return f"{val:.2f}" if abs(val) < 100 else f"{val:.1f}"
+    return f"{val:.2f}"
+
+
+def fmt_pips(delta, pip_size):
+    val = delta / pip_size
+    if abs(val) < 0.05:
+        return "+0.0"
+    if abs(val) >= 1000:
+        return f"{val:+.0f}"
+    return f"{val:+.1f}"
+
+
+def asset_configs():
+    items = [{
+        "key": "GOLD",
+        "symbol": GOLD_SYMBOL,
+        "display": GOLD_DISPLAY,
+        "offset": GOLD_OFFSET,
+        "pip_size": GOLD_PIP_SIZE,
+        "max_sl_atr_m5": MAX_SL_ATR_M5,
+        "max_sl_atr_m15": MAX_SL_ATR_M15,
+        "max_sl_pts_m5": MAX_SL_POINTS_M5,
+        "max_sl_pts_m15": MAX_SL_POINTS_M15,
+    }]
+    if ENABLE_BTC and BTC_SYMBOL:
+        items.append({
+            "key": "BTC",
+            "symbol": BTC_SYMBOL,
+            "display": BTC_DISPLAY,
+            "offset": BTC_OFFSET,
+            "pip_size": BTC_PIP_SIZE,
+            "max_sl_atr_m5": MAX_SL_ATR_BTC_M5,
+            "max_sl_atr_m15": MAX_SL_ATR_BTC_M15,
+            "max_sl_pts_m5": MAX_SL_POINTS_BTC_M5,
+            "max_sl_pts_m15": MAX_SL_POINTS_BTC_M15,
+        })
+    return items
 
 
 # ==================== SQLITE ====================
@@ -150,6 +193,9 @@ def init_db():
             trade_date TEXT NOT NULL,
             order_no INTEGER NOT NULL,
             tf_order_no INTEGER NOT NULL DEFAULT 1,
+            asset_key TEXT NOT NULL DEFAULT 'GOLD',
+            display_symbol TEXT NOT NULL DEFAULT 'XAUUSD',
+            pip_size REAL NOT NULL DEFAULT 0.01,
             timeframe TEXT NOT NULL DEFAULT 'M5'
                 CHECK(timeframe IN ('M5','M15')),
             symbol TEXT NOT NULL,
@@ -191,25 +237,38 @@ def init_db():
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
         if "timeframe" not in cols:
             conn.execute("ALTER TABLE trades ADD COLUMN timeframe TEXT NOT NULL DEFAULT 'M5'")
+        if "asset_key" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN asset_key TEXT NOT NULL DEFAULT 'GOLD'")
+        if "display_symbol" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN display_symbol TEXT NOT NULL DEFAULT 'XAUUSD'")
+        if "pip_size" not in cols:
+            conn.execute("ALTER TABLE trades ADD COLUMN pip_size REAL NOT NULL DEFAULT 0.01")
         if "tf_order_no" not in cols:
             conn.execute("ALTER TABLE trades ADD COLUMN tf_order_no INTEGER NOT NULL DEFAULT 1")
-            for tf in ("M5", "M15"):
-                rows = conn.execute(
-                    "SELECT id FROM trades WHERE timeframe=? ORDER BY id ASC", (tf,)
-                ).fetchall()
-                for idx, r in enumerate(rows, start=1):
-                    conn.execute("UPDATE trades SET tf_order_no=? WHERE id=?", (idx, r["id"]))
+            for a_key in ("GOLD", "BTC"):
+                for tf in ("M5", "M15"):
+                    rows = conn.execute(
+                        "SELECT id FROM trades WHERE asset_key=? AND timeframe=? ORDER BY id ASC",
+                        (a_key, tf),
+                    ).fetchall()
+                    for idx, r in enumerate(rows, start=1):
+                        conn.execute("UPDATE trades SET tf_order_no=? WHERE id=?", (idx, r["id"]))
 
         conn.execute("DROP INDEX IF EXISTS one_open_trade")
+        conn.execute("DROP INDEX IF EXISTS one_open_trade_per_tf")
         conn.execute("CREATE INDEX IF NOT EXISTS trades_closed_at ON trades(closed_at)")
-        conn.execute("CREATE INDEX IF NOT EXISTS trades_tf_no ON trades(timeframe, tf_order_no)")
+        conn.execute("CREATE INDEX IF NOT EXISTS trades_asset_tf_no ON trades(asset_key, timeframe, tf_order_no)")
         conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS one_open_trade_per_tf
-            ON trades(timeframe) WHERE status='OPEN'
+            CREATE UNIQUE INDEX IF NOT EXISTS one_open_trade_per_asset_tf
+            ON trades(asset_key, timeframe) WHERE status='OPEN'
         """)
 
-        save_meta(conn, "notify_M5", "1" if DEFAULT_NOTIFY_M5 else "0")
-        save_meta(conn, "notify_M15", "1" if DEFAULT_NOTIFY_M15 else "0")
+        if meta(conn, "notify_M5") == "":
+            save_meta(conn, "notify_M5", "1" if DEFAULT_NOTIFY_M5 else "0")
+        if meta(conn, "notify_M15") == "":
+            save_meta(conn, "notify_M15", "1" if DEFAULT_NOTIFY_M15 else "0")
+        if meta(conn, "notify_BTC") == "":
+            save_meta(conn, "notify_BTC", "1" if DEFAULT_NOTIFY_BTC else "0")
 
 
 def meta(conn, key, default=""):
@@ -224,17 +283,23 @@ def save_meta(conn, key, value):
     """, (key, str(value)))
 
 
-def notify_enabled(conn, tf):
+def notify_tf_enabled(conn, tf):
     default = "1" if (tf == "M5" and DEFAULT_NOTIFY_M5) or (tf == "M15" and DEFAULT_NOTIFY_M15) else "0"
     return meta(conn, f"notify_{tf}", default) == "1"
 
 
-def set_notify(conn, tf, enabled):
-    save_meta(conn, f"notify_{tf}", "1" if enabled else "0")
+def notify_asset_enabled(conn, asset_key):
+    if asset_key == "BTC":
+        return meta(conn, "notify_BTC", "1" if DEFAULT_NOTIFY_BTC else "0") == "1"
+    return True
 
 
-def enqueue_tf(conn, tf, text):
-    if notify_enabled(conn, tf):
+def set_notify(conn, key_name, enabled):
+    save_meta(conn, f"notify_{key_name}", "1" if enabled else "0")
+
+
+def enqueue_trade_msg(conn, asset_key, tf, text):
+    if notify_asset_enabled(conn, asset_key) and notify_tf_enabled(conn, tf):
         conn.execute("INSERT INTO telegram_outbox(message) VALUES (?)", (text,))
 
 
@@ -242,10 +307,10 @@ def enqueue_sys(conn, text):
     conn.execute("INSERT INTO telegram_outbox(message) VALUES (?)", (text,))
 
 
-def active_trade_by_tf(conn, tf):
+def active_trade(conn, asset_key, tf):
     row = conn.execute(
-        "SELECT * FROM trades WHERE status='OPEN' AND timeframe=? ORDER BY id DESC LIMIT 1",
-        (tf,),
+        "SELECT * FROM trades WHERE status='OPEN' AND asset_key=? AND timeframe=? ORDER BY id DESC LIMIT 1",
+        (asset_key, tf),
     ).fetchone()
     return dict(row) if row else None
 
@@ -267,8 +332,8 @@ def build_quick_stats(conn):
     all_rows = conn.execute("SELECT * FROM trades ORDER BY id ASC").fetchall()
     today_rows = [r for r in all_rows if r["trade_date"] == today_str]
 
-    def summarize(rows, tf):
-        sub = [r for r in rows if r["timeframe"] == tf]
+    def summarize(rows, asset_key, tf):
+        sub = [r for r in rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
         closed = [r for r in sub if r["status"] == "CLOSED"]
         open_cnt = sum(1 for r in sub if r["status"] == "OPEN")
         wins = sum(1 for r in closed if (r["points"] or 0.0) > 1e-9)
@@ -277,31 +342,30 @@ def build_quick_stats(conn):
         pts = sum(float(r["points"] or 0.0) for r in closed)
         return len(sub), open_cnt, wins, be, losses, pts
 
-    m5_t_cnt, m5_t_open, m5_t_w, m5_t_b, m5_t_l, m5_t_pts = summarize(today_rows, "M5")
-    m15_t_cnt, m15_t_open, m15_t_w, m15_t_b, m15_t_l, m15_t_pts = summarize(today_rows, "M15")
+    n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+    n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+    n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
 
-    m5_a_cnt, m5_a_open, m5_a_w, m5_a_b, m5_a_l, m5_a_pts = summarize(all_rows, "M5")
-    m15_a_cnt, m15_a_open, m15_a_w, m15_a_b, m15_a_l, m15_a_pts = summarize(all_rows, "M15")
+    lines = [
+        f"© {BOT_LABEL} BOT",
+        f"📈 THỐNG KÊ NHANH ({now_vn():%d/%m/%Y})",
+        f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]",
+    ]
 
-    today_total = m5_t_pts + m15_t_pts
-    all_total = m5_a_pts + m15_a_pts
+    for cfg in asset_configs():
+        ak = cfg["key"]
+        disp = cfg["display"]
+        ps = cfg["pip_size"]
+        for label, src_rows in (("Hôm nay", today_rows), ("Lũy kế", all_rows)):
+            c5, o5, w5, b5, l5, p5 = summarize(src_rows, ak, "M5")
+            c15, o15, w15, b15, l15, p15 = summarize(src_rows, ak, "M15")
+            tot_pts = p5 + p15
+            lines.append(f"— {disp} ({label}) —")
+            lines.append(f"• M5: {c5} lệnh (mở {o5}) | W/BE/L {w5}/{b5}/{l5} | {fmt_pips(p5, ps)} Pips")
+            lines.append(f"• M15: {c15} lệnh (mở {o15}) | W/BE/L {w15}/{b15}/{l15} | {fmt_pips(p15, ps)} Pips")
+            lines.append(f"• Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
 
-    n_m5 = "BẬT" if notify_enabled(conn, "M5") else "TẮT"
-    n_m15 = "BẬT" if notify_enabled(conn, "M15") else "TẮT"
-
-    return (
-        f"© {BOT_LABEL} BOT\n"
-        f"📈 THỐNG KÊ NHANH ({now_vn():%d/%m/%Y})\n"
-        f"Thông báo: M5 [{n_m5}] | M15 [{n_m15}]\n"
-        f"— Hôm nay —\n"
-        f"• M5: {m5_t_cnt} lệnh (mở {m5_t_open}) | W/BE/L {m5_t_w}/{m5_t_b}/{m5_t_l} | {fmt_pips(m5_t_pts)} Pips\n"
-        f"• M15: {m15_t_cnt} lệnh (mở {m15_t_open}) | W/BE/L {m15_t_w}/{m15_t_b}/{m15_t_l} | {fmt_pips(m15_t_pts)} Pips\n"
-        f"• Tổng hôm nay: {fmt_pips(today_total)} Pips\n"
-        f"— Lũy kế toàn bộ —\n"
-        f"• M5: {m5_a_cnt} lệnh | W/BE/L {m5_a_w}/{m5_a_b}/{m5_a_l} | {fmt_pips(m5_a_pts)} Pips\n"
-        f"• M15: {m15_a_cnt} lệnh | W/BE/L {m15_a_w}/{m15_a_b}/{m5_a_l} | {fmt_pips(m15_a_pts)} Pips\n"
-        f"• Tổng lũy kế: {fmt_pips(all_total)} Pips"
-    )
+    return "\n".join(lines)
 
 
 # ==================== TELEGRAM ====================
@@ -333,7 +397,7 @@ def telegram(method, payload):
         return None, 0, type(exc).__name__
 
 
-def flush_outbox(limit=15):
+def flush_outbox(limit=20):
     if not telegram_ready():
         return
 
@@ -372,17 +436,19 @@ def queue_deploy_notice():
     with db(write=True) as conn:
         if meta(conn, key):
             return
-        n_m5 = "BẬT" if notify_enabled(conn, "M5") else "TẮT"
-        n_m15 = "BẬT" if notify_enabled(conn, "M15") else "TẮT"
+        n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+        n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+        n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
+        pairs = f"{GOLD_DISPLAY} ({GOLD_SYMBOL})" + (f" + {BTC_DISPLAY} ({BTC_SYMBOL})" if ENABLE_BTC else "")
         text = (
             f"© {BOT_LABEL} BOT\n"
-            "✅ ĐÃ CẬP NHẬT TÁCH ID M5/M15, THỐNG KÊ & BẬT/TẮT TIN\n"
-            f"Cặp: {DISPLAY_PAIR} ({SYMBOL}, offset {OFFSET:+.2f})\n"
-            f"Thông báo: M5 [{n_m5}] | M15 [{n_m15}] | Nhịp: {POLL}s\n"
+            "✅ ĐÃ CẬP NHẬT LỌC EMA19/EMA59 & KHÔNG NGHỈ SAU SL\n"
+            f"Cặp: {pairs}\n"
+            f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}] | Nhịp: {POLL}s\n"
             f"Phiên bản: {REVISION[:12]} | Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}"
         )
         if COMMANDS and CHAT_ID.lstrip("-").isdigit():
-            text += "\nLệnh: /check, /thongke, /m5 on|off, /m15 on|off"
+            text += "\nLệnh: /check, /thongke, /m5 on|off, /m15 on|off, /btc on|off"
         enqueue_sys(conn, text)
         save_meta(conn, key, "queued")
 
@@ -453,7 +519,7 @@ def poll_commands():
                     set_notify(conn, "M5", False)
                     enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M5 ({BOT_LABEL}).")
                 else:
-                    cur = "BẬT" if notify_enabled(conn, "M5") else "TẮT"
+                    cur = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
                     enqueue_sys(conn, f"Thông báo M5 đang [{cur}]. Dùng: /m5 on hoặc /m5 off")
                 replied = True
             elif command == "/m15":
@@ -464,17 +530,30 @@ def poll_commands():
                     set_notify(conn, "M15", False)
                     enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M15 ({BOT_LABEL}).")
                 else:
-                    cur = "BẬT" if notify_enabled(conn, "M15") else "TẮT"
+                    cur = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
                     enqueue_sys(conn, f"Thông báo M15 đang [{cur}]. Dùng: /m15 on hoặc /m15 off")
                 replied = True
+            elif command == "/btc":
+                if arg in {"on", "1", "bat", "bật", "open"}:
+                    set_notify(conn, "BTC", True)
+                    enqueue_sys(conn, f"✅ Đã BẬT thông báo {BTC_DISPLAY} ({BOT_LABEL}).")
+                elif arg in {"off", "0", "tat", "tắt", "close"}:
+                    set_notify(conn, "BTC", False)
+                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo {BTC_DISPLAY} ({BOT_LABEL}).")
+                else:
+                    cur = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
+                    enqueue_sys(conn, f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off")
+                replied = True
             elif command == "/notify":
-                n_m5 = "BẬT" if notify_enabled(conn, "M5") else "TẮT"
-                n_m15 = "BẬT" if notify_enabled(conn, "M15") else "TẮT"
+                n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+                n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+                n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
                 enqueue_sys(
                     conn,
                     f"🔔 Trạng thái thông báo ({BOT_LABEL}):\n"
                     f"• M5: {n_m5} (/m5 on | /m5 off)\n"
-                    f"• M15: {n_m15} (/m15 on | /m15 off)"
+                    f"• M15: {n_m15} (/m15 on | /m15 off)\n"
+                    f"• {BTC_DISPLAY}: {n_btc} (/btc on | /btc off)"
                 )
                 replied = True
             elif command == "/start":
@@ -483,7 +562,7 @@ def poll_commands():
                     f"✅ {BOT_LABEL} BOT đang nhận lệnh.\n"
                     f"• /check: kết quả quét gần nhất\n"
                     f"• /thongke: thống kê nhanh M5 & M15\n"
-                    f"• /m5 on|off & /m15 on|off: bật/tắt thông báo từng khung"
+                    f"• /m5 on|off, /m15 on|off, /btc on|off"
                 )
                 replied = True
 
@@ -497,14 +576,14 @@ def poll_commands():
 
 # ==================== NGUỒN NẾN ====================
 
-def fetch_bars():
+def fetch_bars(symbol, offset):
     cutoff = pd.Timestamp.now(tz=UTC) - M5 - GRACE
     best = pd.DataFrame(columns=FIELDS)
 
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
             response = requests.get(
-                f"https://{host}/v8/finance/chart/{quote(SYMBOL, safe='')}",
+                f"https://{host}/v8/finance/chart/{quote(symbol, safe='')}",
                 params={"range": "5d", "interval": "5m"},
                 headers={"User-Agent": "Mozilla/5.0"},
                 timeout=(4, TIMEOUT),
@@ -524,16 +603,16 @@ def fetch_bars():
                 & (frame["High"] >= frame[["Open", "Close"]].max(axis=1))
                 & (frame["Low"] <= frame[["Open", "Close"]].min(axis=1))
             )
-            frame = frame.loc[valid].copy() + OFFSET
+            frame = frame.loc[valid].copy() + offset
             if not frame.empty:
                 if best.empty or (frame.index[-1], len(frame)) > (best.index[-1], len(best)):
                     best = frame
                 age = cutoff + GRACE - frame.index[-1]
-                if age <= pd.Timedelta(minutes=MAX_AGE) and len(frame) >= 50:
+                if age <= pd.Timedelta(minutes=MAX_AGE) and len(frame) >= 65:
                     return frame
         except (requests.RequestException, KeyError, IndexError, TypeError,
                 ValueError, AttributeError) as exc:
-            log.warning("Nguồn nến %s chưa đọc được: %s", host, type(exc).__name__)
+            log.warning("Nguồn nến %s (%s) chưa đọc được: %s", symbol, host, type(exc).__name__)
 
     return best
 
@@ -554,7 +633,7 @@ def build_m15_frame(frame):
     return m15
 
 
-# ==================== CHIẾN LƯỢC RIÊNG CHO TỪNG KHUNG ====================
+# ==================== CHIẾN LƯỢC EMA19/EMA59 CHO TỪNG KHUNG ====================
 
 def ema(series, length):
     return series.ewm(span=length, adjust=False, min_periods=length).mean()
@@ -574,15 +653,15 @@ def calc_atr_series(bars):
     return true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
 
 
-def evaluate_timeframe(bars, tf):
-    """Đánh giá tín hiệu độc lập cho khung M5 hoặc M15 (EMA9 / EMA20 + độ dốc ATR + SL gọn)."""
+def evaluate_timeframe(bars, tf, cfg):
+    """Đánh giá tín hiệu theo EMA19 (nhịp hồi) + EMA59 (xu hướng) & nến xác nhận bật."""
     is_m5 = tf == "M5"
     duration = M5 if is_m5 else M15
-    min_bars = 50
-    fast_mode = flag("ENABLE_FAST_M5", "1") if is_m5 else flag("ENABLE_FAST_M15", "1")
-    zone_len = 5 if fast_mode else 7
-    max_sl_atr = MAX_SL_ATR_M5 if is_m5 else MAX_SL_ATR_M15
-    max_sl_points = MAX_SL_POINTS_M5 if is_m5 else MAX_SL_POINTS_M15
+    min_bars = 65
+    fast_mode = flag("ENABLE_FAST_M5", "0") if is_m5 else flag("ENABLE_FAST_M15", "0")
+    zone_len = 5 if fast_mode else 6
+    max_sl_atr = cfg["max_sl_atr_m5"] if is_m5 else cfg["max_sl_atr_m15"]
+    max_sl_points = cfg["max_sl_pts_m5"] if is_m5 else cfg["max_sl_pts_m15"]
 
     if bars is None or len(bars) < min_bars:
         count = 0 if bars is None else len(bars)
@@ -595,51 +674,56 @@ def evaluate_timeframe(bars, tf):
 
     close, high, low = bars["Close"], bars["High"], bars["Low"]
     line9 = ema(close, 9)
-    line20 = ema(close, 20)
+    line19 = ema(close, 19)
+    line59 = ema(close, 59)
     atr_series = calc_atr_series(bars)
 
     entry = float(close.iloc[-1])
     opened = float(bars["Open"].iloc[-1])
     atr = float(atr_series.iloc[-1])
-    ema9_now = float(line9.iloc[-1])
-    ema20_now = float(line20.iloc[-1])
-    ema9_prev = float(line9.iloc[-2])
-    ema20_prev = float(line20.iloc[-2])
+    ema19_now = float(line19.iloc[-1])
+    ema59_now = float(line59.iloc[-1])
+    ema19_prev = float(line19.iloc[-2])
+    ema59_prev = float(line59.iloc[-2])
 
     if (
         not all(
             math.isfinite(x)
-            for x in (entry, opened, atr, ema9_now, ema20_now, ema9_prev, ema20_prev)
+            for x in (entry, opened, atr, ema19_now, ema59_now, ema19_prev, ema59_prev)
         )
         or atr <= 0
     ):
-        return None, f"[{tf}] Chỉ báo EMA9/EMA20 hoặc ATR chưa hợp lệ."
+        return None, f"[{tf}] Chỉ báo EMA19/EMA59 hoặc ATR chưa hợp lệ."
 
-    if ema9_now > ema20_now and entry > ema20_now:
+    if ema19_now > ema59_now and entry > ema19_now:
         sign, side = 1, "BUY"
-    elif ema9_now < ema20_now and entry < ema20_now:
+    elif ema19_now < ema59_now and entry < ema19_now:
         sign, side = -1, "SELL"
     else:
-        return None, f"[{tf}] Chưa đồng thuận cấu trúc giá và EMA9/EMA20."
+        return None, f"[{tf}] Chưa đồng thuận cấu trúc giá và EMA19/EMA59."
 
     min_slope = MIN_EMA_SLOPE_ATR * atr
-    slope9 = sign * (ema9_now - ema9_prev)
-    slope20 = sign * (ema20_now - ema20_prev)
-    if slope9 < min_slope or slope20 < min_slope:
+    slope19 = sign * (ema19_now - ema19_prev)
+    slope59 = sign * (ema59_now - ema59_prev)
+    if slope19 < min_slope or slope59 < min_slope * 0.5:
         return (
             None,
-            f"[{tf}] Độ dốc EMA9/EMA20 ({slope9 / atr:.3f} / {slope20 / atr:.3f} ATR) < {MIN_EMA_SLOPE_ATR:.3f} ATR.",
+            f"[{tf}] Độ dốc EMA19/EMA59 ({slope19 / atr:.3f} / {slope59 / atr:.3f} ATR) chưa đạt lực xu hướng.",
         )
 
-    gap = sign * (entry - ema20_now)
-    max_gap = 2.8 if fast_mode else 2.2
+    gap = sign * (entry - ema19_now)
+    max_gap = 2.4 if fast_mode else 1.85
     if gap > max_gap * atr:
-        return None, f"[{tf}] Giá đã xa EMA20 ({gap / atr:.2f} ATR), không đuổi giá."
+        return None, f"[{tf}] Giá đã xa EMA19 ({gap / atr:.2f} ATR), không đuổi giá."
+
+    candle_confirmed = sign * (entry - opened) > 0
+    if not candle_confirmed:
+        return None, f"[{tf}] Nến đóng chưa xác nhận hướng {'TĂNG' if sign == 1 else 'GIẢM'}."
 
     touch_pad = (0.45 if fast_mode else 0.35) * atr_series
-    touched_ema20 = (low <= line20 + touch_pad) & (high >= line20 - touch_pad)
+    touched_ema19 = (low <= line19 + touch_pad) & (high >= line19 - touch_pad)
     touched_ema9 = (low <= line9 + touch_pad) & (high >= line9 - touch_pad)
-    touched = touched_ema20 | touched_ema9
+    touched = touched_ema19 | touched_ema9
     prior_extreme = float(high.iloc[-2] if sign == 1 else low.iloc[-2])
 
     has_4 = consecutive(bars.index[-4:], 4, duration)
@@ -647,8 +731,7 @@ def evaluate_timeframe(bars, tf):
     if fast_mode and has_4:
         pullback = pullback or (
             bool(touched.iloc[-4:].any())
-            and sign * (entry - opened) > 0
-            and (sign * (entry - prior_extreme) > 0 or sign * (entry - float(close.iloc[-2])) > 0)
+            and sign * (entry - float(close.iloc[-2])) > 0
         )
 
     breakout = False
@@ -661,19 +744,24 @@ def evaluate_timeframe(bars, tf):
         breakout = sign * (entry - zone) > 0
 
     if not pullback and not breakout:
-        return None, f"[{tf}] Xu hướng {'TĂNG' if sign == 1 else 'GIẢM'} dốc đạt, chờ hồi EMA9/EMA20 hoặc phá vùng."
+        return None, f"[{tf}] Xu hướng {'TĂNG' if sign == 1 else 'GIẢM'} đạt, chờ hồi EMA19 xác nhận bật hoặc phá vùng."
 
     lookback = 3 if is_m5 else 2
     structure = float(low.iloc[-lookback:].min() if sign == 1 else high.iloc[-lookback:].max())
-    stop = structure - sign * 0.10 * atr
-    raw_risk = max(0.75 * atr, sign * (entry - stop))
+    stop = structure - sign * 0.12 * atr
+    raw_risk = max(0.80 * atr, sign * (entry - stop))
     if not math.isfinite(raw_risk) or raw_risk <= 0:
         return None, f"[{tf}] Khoảng cách SL không hợp lệ, bỏ qua."
 
     risk = min(raw_risk, max_sl_atr * atr, max_sl_points)
+    setup = "HỒI EMA19/EMA59 XÁC NHẬN" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
 
-    setup = "HỒI EMA9/EMA20 DỐC" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
     return {
+        "asset_key": cfg["key"],
+        "display_symbol": cfg["display"],
+        "symbol": cfg["symbol"],
+        "offset": cfg["offset"],
+        "pip_size": cfg["pip_size"],
         "timeframe": tf,
         "side": side,
         "entry": entry,
@@ -683,16 +771,17 @@ def evaluate_timeframe(bars, tf):
         "tp3": entry + sign * 3 * risk,
         "setup": setup,
         "bar_time": bars.index[-1],
-        "bar_close_time": bars.index[-1] + duration,
     }, ""
 
 
-# ==================== MỞ VÀ THEO DÕI LỆNH (MẪU TIN CAUTURONG) ====================
+# ==================== MỞ VÀ THEO DÕI LỆNH ====================
 
 def open_trade(conn, signal):
+    ak = signal["asset_key"]
     tf = signal["timeframe"]
+    disp = signal["display_symbol"]
     bar_time = signal["bar_time"]
-    key = f"last_signal_bar:{SYMBOL}:{tf}"
+    key = f"last_signal_bar:{ak}:{signal['symbol']}:{tf}"
     previous = meta(conn, key)
     if previous and bar_time <= pd.Timestamp(previous):
         return f"[{tf}] Nến này đã báo tín hiệu; không gửi trùng."
@@ -703,40 +792,48 @@ def open_trade(conn, signal):
         "SELECT COALESCE(MAX(order_no),0)+1 FROM trades WHERE trade_date=?", (day,)
     ).fetchone()[0]
     tf_no = conn.execute(
-        "SELECT COALESCE(MAX(tf_order_no),0)+1 FROM trades WHERE timeframe=?", (tf,)
+        "SELECT COALESCE(MAX(tf_order_no),0)+1 FROM trades WHERE asset_key=? AND timeframe=?",
+        (ak, tf),
     ).fetchone()[0]
     ts = bar_time.isoformat()
     side = signal["side"]
     entry, sl, tp1, tp2, tp3 = (
         signal[k] for k in ("entry", "sl", "tp1", "tp2", "tp3")
     )
-    row = conn.execute("""
+    conn.execute("""
         INSERT INTO trades (
-            trade_date,order_no,tf_order_no,timeframe,symbol,price_offset,side,entry,initial_sl,sl,
-            tp1,tp2,tp3,bar_time,last_checked_bar,opened_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-    """, (day, number, tf_no, tf, SYMBOL, OFFSET, side, entry, sl, sl, tp1, tp2, tp3,
-          ts, ts, opened.isoformat()))
+            trade_date,order_no,tf_order_no,asset_key,display_symbol,pip_size,timeframe,
+            symbol,price_offset,side,entry,initial_sl,sl,tp1,tp2,tp3,
+            bar_time,last_checked_bar,opened_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        day, number, tf_no, ak, disp, signal["pip_size"], tf,
+        signal["symbol"], signal["offset"], side, entry, sl, sl, tp1, tp2, tp3,
+        ts, ts, opened.isoformat(),
+    ))
     trade_id = f"{tf_no:03d}"
     save_meta(conn, key, ts)
 
-    enqueue_tf(conn, tf, (
+    enqueue_trade_msg(conn, ak, tf, (
         f"🔥 LỆNH {vn_side(side)} [{tf}] (© {BOT_LABEL})\n"
-        f"Cặp: {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
-        f"Entry: {entry:.2f}\n"
-        f"SL: {sl:.2f}\n"
-        f"TP1: {tp1:.2f}\n"
-        f"TP2: {tp2:.2f}"
+        f"Cặp: {disp} | {tf_tag(tf)} ID: {trade_id}\n"
+        f"Entry: {fmt_price(entry, ak)}\n"
+        f"SL: {fmt_price(sl, ak)}\n"
+        f"TP1: {fmt_price(tp1, ak)}\n"
+        f"TP2: {fmt_price(tp2, ak)}"
     ))
     return f"[{tf}] Mở lệnh {vn_side(side)} {tf_tag(tf)} ID {trade_id}: {signal['setup']}."
 
 
-def monitor_trade(conn, trade, bars):
+def monitor_trade(conn, trade, bars, cfg):
+    ak = trade["asset_key"]
     tf = trade["timeframe"]
+    disp = trade["display_symbol"] or cfg["display"]
+    pip_size = float(trade["pip_size"] or cfg["pip_size"])
     trade_id = format_tf_id(trade)
 
-    if trade["symbol"] != SYMBOL or trade["price_offset"] != OFFSET:
-        return f"[{tf}] Bỏ qua lệnh {tf_tag(tf)} ID {trade_id} (khác cấu hình symbol/offset hiện tại)."
+    if trade["symbol"] != cfg["symbol"] or float(trade["price_offset"]) != float(cfg["offset"]):
+        return f"[{tf}] Bỏ qua lệnh {tf_tag(tf)} ID {trade_id} (khác cấu hình hiện tại)."
 
     if bars is None or bars.empty:
         return f"[{tf}] Đang theo dõi lệnh {tf_tag(tf)} ID {trade_id} (chưa có nến {tf} mới)."
@@ -790,20 +887,20 @@ def monitor_trade(conn, trade, bars):
 
         badge = "🟢 LÃI" if total_eq_delta > 1e-9 else ("⚪ HÒA" if abs(total_eq_delta) <= 1e-9 else "🔴 LỖ")
         if tp1_hit:
-            tp1_line = f"TP1 (chốt 50%): {fmt_pips(0.5 * tp1_delta)} Pips"
-            rem_line = f"Phần còn lại (50%): {fmt_pips(0.5 * rem_delta)} Pips"
+            tp1_line = f"TP1 (chốt 50%): {fmt_pips(0.5 * tp1_delta, pip_size)} Pips"
+            rem_line = f"Phần còn lại (50%): {fmt_pips(0.5 * rem_delta, pip_size)} Pips"
         else:
             tp1_line = "TP1: Chưa chốt (0.0 Pips)"
-            rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta)} Pips"
+            rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta, pip_size)} Pips"
 
-        enqueue_tf(conn, tf, (
+        enqueue_trade_msg(conn, ak, tf, (
             f"© {BOT_LABEL} BOT\n"
             f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn} [{tf}]\n"
-            f"Cặp: {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
+            f"Cặp: {disp} | {tf_tag(tf)} ID: {trade_id}\n"
             f"Lý do: 🛑 {reason_label}\n"
             f"{tp1_line}\n"
             f"{rem_line}\n"
-            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta)} Pips"
+            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta, pip_size)} Pips"
         ))
 
     latest_bar_ts = last_checked
@@ -817,35 +914,35 @@ def monitor_trade(conn, trade, bars):
         if sl_hit:
             reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
             finalize_trade(sl, reason_label, bar_ts, tp2_flag=0)
-            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đóng hoàn toàn ({reason_label}) tại {sl:.2f}."
+            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đóng hoàn toàn ({reason_label}) tại {fmt_price(sl, ak)}."
 
         tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
         if tp1_reached and not tp1_hit:
             tp1_hit = 1
-            enqueue_tf(conn, tf, (
+            enqueue_trade_msg(conn, ak, tf, (
                 f"🎯 CHỐT LÃI TP1 [{tf}]\n"
-                f"Lệnh: {side_vn} {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
-                f"Giá TP1: {tp1:.2f}\n"
-                f"Chốt 50%: {fmt_pips(tp1_delta)} Pips\n"
-                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta)} Pips\n"
+                f"Lệnh: {side_vn} {disp} | {tf_tag(tf)} ID: {trade_id}\n"
+                f"Giá TP1: {fmt_price(tp1, ak)}\n"
+                f"Chốt 50%: {fmt_pips(tp1_delta, pip_size)} Pips\n"
+                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta, pip_size)} Pips\n"
                 f"Phần còn lại 50% tiếp tục theo SL/TP2."
             ))
-            status_notes.append(f"Chốt 50% TP1 ({tp1:.2f}).")
+            status_notes.append(f"Chốt 50% TP1 ({fmt_price(tp1, ak)}).")
 
             if not be_moved:
                 sl = entry
                 be_moved = 1
-                enqueue_tf(conn, tf, (
+                enqueue_trade_msg(conn, ak, tf, (
                     f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
-                    f"Lệnh: {side_vn} {DISPLAY_PAIR} | {tf_tag(tf)} ID: {trade_id}\n"
+                    f"Lệnh: {side_vn} {disp} | {tf_tag(tf)} ID: {trade_id}\n"
                     f"Anh em đã an toàn, gồng lãi thoải mái nhé!"
                 ))
-                status_notes.append(f"Dời SL hòa vốn {sl:.2f}.")
+                status_notes.append(f"Dời SL hòa vốn {fmt_price(sl, ak)}.")
 
         tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
         if tp2_reached:
             finalize_trade(tp2, "Đạt mục tiêu TP2", bar_ts, tp2_flag=1)
-            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đạt TP2 tại {tp2:.2f} và đóng hoàn toàn."
+            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đạt TP2 tại {fmt_price(tp2, ak)} và đóng hoàn toàn."
 
     conn.execute("""
         UPDATE trades
@@ -855,7 +952,7 @@ def monitor_trade(conn, trade, bars):
 
     if status_notes:
         return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id}: " + " ".join(status_notes)
-    return f"[{tf}] Đang mở lệnh {side_vn} {tf_tag(tf)} ID {trade_id} (Entry {entry:.2f}, SL {sl:.2f})."
+    return f"[{tf}] Đang mở lệnh {side_vn} {tf_tag(tf)} ID {trade_id} (Entry {fmt_price(entry, ak)}, SL {fmt_price(sl, ak)})."
 
 
 # ==================== TỔNG KẾT NGÀY & VÒNG LẶP CHÍNH ====================
@@ -879,67 +976,77 @@ def maybe_send_daily_summary(conn):
         (day_str,),
     ).fetchall()
 
-    def tf_block(tf_label):
-        sub = [r for r in rows if r["timeframe"] == tf_label]
-        closed_sub = [r for r in sub if r["status"] == "CLOSED"]
-        open_sub = [r for r in sub if r["status"] == "OPEN"]
-        w = sum(1 for r in closed_sub if (r["points"] or 0.0) > 1e-9)
-        l = sum(1 for r in closed_sub if (r["points"] or 0.0) < -1e-9)
-        b = len(closed_sub) - w - l
-        pts = sum(float(r["points"] or 0.0) for r in closed_sub)
-        return (
-            f"• {tf_label}: {len(sub)} lệnh (đóng {len(closed_sub)}, mở {len(open_sub)}) "
-            f"| W/BE/L: {w}/{b}/{l} | {fmt_pips(pts)} Pips"
-        )
+    lines = [
+        f"© {BOT_LABEL} BOT",
+        f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y}",
+    ]
+    for cfg in asset_configs():
+        ak = cfg["key"]
+        disp = cfg["display"]
+        ps = cfg["pip_size"]
+        sub_all = [r for r in rows if r["asset_key"] == ak]
+        tot_pts = sum(float(r["points"] or 0.0) for r in sub_all if r["status"] == "CLOSED")
+        lines.append(f"— {disp} —")
+        for tf_label in ("M5", "M15"):
+            sub = [r for r in sub_all if r["timeframe"] == tf_label]
+            closed_sub = [r for r in sub if r["status"] == "CLOSED"]
+            open_sub = [r for r in sub if r["status"] == "OPEN"]
+            w = sum(1 for r in closed_sub if (r["points"] or 0.0) > 1e-9)
+            l = sum(1 for r in closed_sub if (r["points"] or 0.0) < -1e-9)
+            b = len(closed_sub) - w - l
+            pts = sum(float(r["points"] or 0.0) for r in closed_sub)
+            lines.append(
+                f"• {tf_label}: {len(sub)} lệnh (đóng {len(closed_sub)}, mở {len(open_sub)}) "
+                f"| W/BE/L: {w}/{b}/{l} | {fmt_pips(pts, ps)} Pips"
+            )
+        lines.append(f"Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
 
-    total_points = sum(float(r["points"] or 0.0) for r in rows if r["status"] == "CLOSED")
-    text = (
-        f"© {BOT_LABEL} BOT\n"
-        f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y}\n"
-        f"Cặp: {DISPLAY_PAIR} ({SYMBOL}, offset {OFFSET:+.2f})\n"
-        f"{tf_block('M5')}\n"
-        f"{tf_block('M15')}\n"
-        f"Tổng cộng: {fmt_pips(total_points)} Pips"
-    )
-    enqueue_sys(conn, text)
+    enqueue_sys(conn, "\n".join(lines))
     save_meta(conn, summary_key, now.isoformat())
 
 
 def run_cycle():
-    m5_frame = fetch_bars()
-    m15_frame = build_m15_frame(m5_frame)
+    scan_sections = []
 
-    sig_m5, reason_m5 = evaluate_timeframe(m5_frame, "M5")
-    sig_m15, reason_m15 = evaluate_timeframe(m15_frame, "M15")
+    for cfg in asset_configs():
+        ak = cfg["key"]
+        disp = cfg["display"]
+        m5_frame = fetch_bars(cfg["symbol"], cfg["offset"])
+        m15_frame = build_m15_frame(m5_frame)
+
+        sig_m5, reason_m5 = evaluate_timeframe(m5_frame, "M5", cfg)
+        sig_m15, reason_m15 = evaluate_timeframe(m15_frame, "M15", cfg)
+
+        with db(write=True) as conn:
+            open_m5 = active_trade(conn, ak, "M5")
+            if open_m5 is not None:
+                detail_m5 = monitor_trade(conn, open_m5, m5_frame, cfg)
+            elif sig_m5 is not None:
+                detail_m5 = open_trade(conn, sig_m5)
+            else:
+                detail_m5 = reason_m5
+
+            open_m15 = active_trade(conn, ak, "M15")
+            if open_m15 is not None:
+                detail_m15 = monitor_trade(conn, open_m15, m15_frame, cfg)
+            elif sig_m15 is not None:
+                detail_m15 = open_trade(conn, sig_m15)
+            else:
+                detail_m15 = reason_m15
+
+        px_txt = f" ({fmt_price(float(m5_frame['Close'].iloc[-1]), ak)})" if m5_frame is not None and not m5_frame.empty else ""
+        scan_sections.append(f"[{disp}{px_txt}] {detail_m5} | {detail_m15}")
 
     with db(write=True) as conn:
-        open_m5 = active_trade_by_tf(conn, "M5")
-        if open_m5 is not None:
-            detail_m5 = monitor_trade(conn, open_m5, m5_frame)
-        elif sig_m5 is not None:
-            detail_m5 = open_trade(conn, sig_m5)
-        else:
-            detail_m5 = reason_m5
-
-        open_m15 = active_trade_by_tf(conn, "M15")
-        if open_m15 is not None:
-            detail_m15 = monitor_trade(conn, open_m15, m15_frame)
-        elif sig_m15 is not None:
-            detail_m15 = open_trade(conn, sig_m15)
-        else:
-            detail_m15 = reason_m15
-
         maybe_send_daily_summary(conn)
-
-        last_price_txt = f" | Giá: {float(m5_frame['Close'].iloc[-1]):.2f}" if m5_frame is not None and not m5_frame.empty else ""
-        n_m5 = "BẬT" if notify_enabled(conn, "M5") else "TẮT"
-        n_m15 = "BẬT" if notify_enabled(conn, "M15") else "TẮT"
+        n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+        n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+        n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
         scan_ts = int(time.time())
         scan_text = (
-            f"📡 QUÉT {DISPLAY_PAIR}{last_price_txt} (© {BOT_LABEL})\n"
-            f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y} | Tin: M5[{n_m5}] M15[{n_m15}]\n"
-            f"1) {detail_m5}\n"
-            f"2) {detail_m15}"
+            f"📡 QUÉT ĐA CẶP (© {BOT_LABEL})\n"
+            f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y} | Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]\n"
+            + "\n".join(scan_sections)
         )
         save_meta(conn, "latest_scan_text", scan_text)
         save_meta(conn, "latest_scan_at", str(scan_ts))
@@ -992,20 +1099,21 @@ def health():
         open_rows = all_open_trades(conn)
         latest_scan = meta(conn, "latest_scan_text", "Chưa có dữ liệu quét.")
         outbox_count = conn.execute("SELECT COUNT(*) FROM telegram_outbox").fetchone()[0]
-        n_m5 = notify_enabled(conn, "M5")
-        n_m15 = notify_enabled(conn, "M15")
 
     return jsonify({
         "ok": True,
         "bot": BOT_LABEL,
-        "symbol": SYMBOL,
-        "display_symbol": DISPLAY_PAIR,
-        "offset": OFFSET,
+        "assets": [c["display"] for c in asset_configs()],
         "revision": REVISION[:12],
-        "notify": {"M5": n_m5, "M15": n_m15},
+        "notify": {
+            "M5": notify_tf_enabled(conn, "M5"),
+            "M15": notify_tf_enabled(conn, "M15"),
+            "BTC": notify_asset_enabled(conn, "BTC"),
+        },
         "open_trades": [
             {
                 "id": r["id"],
+                "asset": r["display_symbol"],
                 "tf_id": format_tf_id(r),
                 "timeframe": r["timeframe"],
                 "side": r["side"],
