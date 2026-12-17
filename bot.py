@@ -176,8 +176,9 @@ def asset_configs():
 
 @contextmanager
 def db(write=False):
-    with closing(sqlite3.connect(DB_PATH, timeout=10)) as conn:
+    with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         with conn:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
@@ -1013,7 +1014,6 @@ ensure_background_worker()
 @app.route("/health")
 def home():
     ensure_background_worker()
-    init_db()
     with db() as conn:
         open_list = all_open_trades(conn)
         pending = conn.execute("SELECT COUNT(*) AS c FROM telegram_outbox").fetchone()["c"]
