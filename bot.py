@@ -53,8 +53,8 @@ def env_float(name, default, minimum, maximum):
     return value
 
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CAUTURONG"
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
@@ -185,9 +185,9 @@ def db(write=False):
 
 
 def init_db():
-    with db() as conn:
-        conn.execute("PRAGMA journal_mode=WAL").fetchone()
     with db(write=True) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript("""
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY,
             trade_date TEXT NOT NULL,
@@ -208,8 +208,10 @@ def init_db():
             sl REAL NOT NULL,
             tp1 REAL NOT NULL,
             tp2 REAL NOT NULL,
+            tp3 REAL NOT NULL,
             tp1_hit INTEGER NOT NULL DEFAULT 0,
             tp2_hit INTEGER NOT NULL DEFAULT 0,
+            tp3_hit INTEGER NOT NULL DEFAULT 0,
             be_moved INTEGER NOT NULL DEFAULT 0,
             bar_time TEXT NOT NULL,
             last_checked_bar TEXT NOT NULL,
@@ -327,43 +329,43 @@ def format_tf_id(trade):
 
 def build_quick_stats(conn):
     today_str = now_vn().date().isoformat()
-    today_rows = conn.execute(
-        "SELECT * FROM trades WHERE trade_date=? ORDER BY id ASC",
-        (today_str,),
-    ).fetchall()
+    all_rows = conn.execute("SELECT * FROM trades ORDER BY id ASC").fetchall()
+    today_rows = [r for r in all_rows if r["trade_date"] == today_str]
 
-    def tf_summary(asset_key, tf):
-        sub = [r for r in today_rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
+    def summarize(rows, asset_key, tf):
+        sub = [r for r in rows if r["asset_key"] == asset_key and r["timeframe"] == tf]
         closed = [r for r in sub if r["status"] == "CLOSED"]
+        open_cnt = sum(1 for r in sub if r["status"] == "OPEN")
         wins = sum(1 for r in closed if (r["points"] or 0.0) > 1e-9)
         losses = sum(1 for r in closed if (r["points"] or 0.0) < -1e-9)
+        be = len(closed) - wins - losses
         pts = sum(float(r["points"] or 0.0) for r in closed)
-        return len(sub), wins, losses, pts
+        return len(sub), open_cnt, wins, be, losses, pts
+
+    n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+    n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+    n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
 
     lines = [
         f"© {BOT_LABEL} BOT",
-        "📊 TỔNG KẾT NHANH",
-        f"{now_vn():%d/%m/%Y}",
+        f"📈 THỐNG KÊ NHANH ({now_vn():%d/%m/%Y})",
+        f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]",
     ]
 
     for cfg in asset_configs():
         ak = cfg["key"]
         disp = cfg["display"]
         ps = cfg["pip_size"]
+        for label, src_rows in (("Hôm nay", today_rows), ("Lũy kế", all_rows)):
+            c5, o5, w5, b5, l5, p5 = summarize(src_rows, ak, "M5")
+            c15, o15, w15, b15, l15, p15 = summarize(src_rows, ak, "M15")
+            tot_pts = p5 + p15
+            lines.append(f"— {disp} ({label}) —")
+            lines.append(f"• M5: {c5} lệnh (mở {o5}) | W/BE/L {w5}/{b5}/{l5} | {fmt_pips(p5, ps)} Pips")
+            lines.append(f"• M15: {c15} lệnh (mở {o15}) | W/BE/L {w15}/{b15}/{l15} | {fmt_pips(p15, ps)} Pips")
+            lines.append(f"• Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
 
-        c5, w5, l5, p5 = tf_summary(ak, "M5")
-        c15, w15, l15, p15 = tf_summary(ak, "M15")
-        tot_pts = p5 + p15
-
-        lines.append("")
-        lines.append(f"Lệnh:{disp} | m5 {c5} (Win: {w5} | Loss: {l5})")
-        lines.append(f"Pips: {fmt_pips(p5, ps)}")
-        lines.append("")
-        lines.append(f"Lệnh:{disp} | m15 {c15} (Win: {w15} | Loss: {l15})")
-        lines.append(f"Pips: {fmt_pips(p15, ps)}")
-        lines.append(f"Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
-
-    return "\n".join(lines).strip()
+    return "\n".join(lines)
 
 
 # ==================== TELEGRAM ====================
@@ -440,7 +442,7 @@ def queue_deploy_notice():
         pairs = f"{GOLD_DISPLAY} ({GOLD_SYMBOL})" + (f" + {BTC_DISPLAY} ({BTC_SYMBOL})" if ENABLE_BTC else "")
         text = (
             f"© {BOT_LABEL} BOT\n"
-            "✅ ĐÃ CẬP NHẬT LỌC EMA19/EMA59 & CHỐT TỚI TP2\n"
+            "✅ ĐÃ CẬP NHẬT LỌC EMA19/EMA59 & KHÔNG NGHỈ SAU SL\n"
             f"Cặp: {pairs}\n"
             f"Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}] | Nhịp: {POLL}s\n"
             f"Phiên bản: {REVISION[:12]} | Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y}"
@@ -486,16 +488,9 @@ def poll_commands():
     if not updates:
         return 5
 
-    max_update_id = None
     replied = False
     with db(write=True) as conn:
         for update in updates:
-            try:
-                upd_id = int(update.get("update_id"))
-                max_update_id = upd_id if max_update_id is None else max(max_update_id, upd_id)
-            except (TypeError, ValueError):
-                pass
-
             message = update.get("message") or {}
             if str((message.get("chat") or {}).get("id")) != CHAT_ID:
                 continue
@@ -549,450 +544,537 @@ def poll_commands():
                     cur = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
                     enqueue_sys(conn, f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off")
                 replied = True
-            elif command in {"/help", "/start"}:
+            elif command == "/notify":
+                n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
+                n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
+                n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
                 enqueue_sys(
                     conn,
-                    f"© {BOT_LABEL} BOT\n"
-                    "Lệnh hỗ trợ:\n"
-                    "/check - Trạng thái quét & lệnh mở\n"
-                    "/thongke - Thống kê Win/Loss & Pips\n"
-                    "/m5 on|off - Bật/tắt khung M5\n"
-                    "/m15 on|off - Bật/tắt khung M15\n"
-                    f"/btc on|off - Bật/tắt {BTC_DISPLAY}",
+                    f"🔔 Trạng thái thông báo ({BOT_LABEL}):\n"
+                    f"• M5: {n_m5} (/m5 on | /m5 off)\n"
+                    f"• M15: {n_m15} (/m15 on | /m15 off)\n"
+                    f"• {BTC_DISPLAY}: {n_btc} (/btc on | /btc off)"
+                )
+                replied = True
+            elif command == "/start":
+                enqueue_sys(
+                    conn,
+                    f"✅ {BOT_LABEL} BOT đang nhận lệnh.\n"
+                    f"• /check: kết quả quét gần nhất\n"
+                    f"• /thongke: thống kê nhanh M5 & M15\n"
+                    f"• /m5 on|off, /m15 on|off, /btc on|off"
                 )
                 replied = True
 
-        if max_update_id is not None:
-            save_meta(conn, key, str(max_update_id + 1))
+        save_meta(conn, key, max(item["update_id"] for item in updates) + 1)
 
-    return 1 if replied else 5
+    if replied:
+        flush_outbox()
 
-
-# ==================== DỮ LIỆU NẾN & CHỈ BÁO ====================
-
-def fetch_candles(symbol, interval, range_str, offset):
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(symbol)}"
-    params = {"interval": interval, "range": range_str, "includePrePost": "false"}
-    headers = {"User-Agent": "Mozilla/5.0"}
-    resp = requests.get(url, params=params, headers=headers, timeout=(4, TIMEOUT))
-    resp.raise_for_status()
-    payload = resp.json()
-
-    chart = (payload.get("chart") or {})
-    if chart.get("error"):
-        raise RuntimeError(f"Yahoo chart error: {chart['error']}")
-
-    results = chart.get("result") or []
-    if not results:
-        raise RuntimeError("Không có dữ liệu chart trả về.")
-
-    res = results[0]
-    timestamps = res.get("timestamp") or []
-    quote_list = ((res.get("indicators") or {}).get("quote") or [])
-    if not timestamps or not quote_list:
-        raise RuntimeError("Thiếu timestamps hoặc quote.")
-
-    q = quote_list[0]
-    df = pd.DataFrame({
-        "Open": q.get("open"),
-        "High": q.get("high"),
-        "Low": q.get("low"),
-        "Close": q.get("close"),
-    }, index=pd.to_datetime(timestamps, unit="s", utc=True))
-
-    for col in FIELDS:
-        df[col] = pd.to_numeric(df[col], errors="coerce") + float(offset)
-
-    df = df.dropna(subset=list(FIELDS)).sort_index()
-    df = df[~df.index.duplicated(keep="last")]
-    return df
+    return 5
 
 
-def closed_bars(df, tf_delta):
-    if df is None or df.empty:
-        return pd.DataFrame(columns=list(FIELDS))
-    now_utc = datetime.now(UTC)
-    cutoff = pd.Timestamp(now_utc) - tf_delta - GRACE
-    done = df[df.index <= cutoff]
-    return done
+# ==================== NGUỒN NẾN ====================
+
+def fetch_bars(symbol, offset):
+    cutoff = pd.Timestamp.now(tz=UTC) - M5 - GRACE
+    best = pd.DataFrame(columns=FIELDS)
+
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        try:
+            response = requests.get(
+                f"https://{host}/v8/finance/chart/{quote(symbol, safe='')}",
+                params={"range": "5d", "interval": "5m"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=(4, TIMEOUT),
+            )
+            response.raise_for_status()
+            result = response.json()["chart"]["result"][0]
+            values = result["indicators"]["quote"][0]
+            index = pd.to_datetime(result["timestamp"], unit="s", utc=True)
+            frame = pd.DataFrame(
+                {name: values[name.lower()] for name in FIELDS}, index=index
+            ).apply(pd.to_numeric, errors="coerce")
+            frame = frame.replace([math.inf, -math.inf], math.nan).dropna().sort_index()
+            frame = frame.loc[~frame.index.duplicated(keep="last")]
+            valid = (
+                (frame.index <= cutoff)
+                & (frame.index == frame.index.floor("5min"))
+                & (frame["High"] >= frame[["Open", "Close"]].max(axis=1))
+                & (frame["Low"] <= frame[["Open", "Close"]].min(axis=1))
+            )
+            frame = frame.loc[valid].copy() + offset
+            if not frame.empty:
+                if best.empty or (frame.index[-1], len(frame)) > (best.index[-1], len(best)):
+                    best = frame
+                age = cutoff + GRACE - frame.index[-1]
+                if age <= pd.Timedelta(minutes=MAX_AGE) and len(frame) >= 65:
+                    return frame
+        except (requests.RequestException, KeyError, IndexError, TypeError,
+                ValueError, AttributeError) as exc:
+            log.warning("Nguồn nến %s (%s) chưa đọc được: %s", symbol, host, type(exc).__name__)
+
+    return best
 
 
-def attach_indicators(df):
-    out = df.copy()
-    out["ema19"] = out["Close"].ewm(span=19, adjust=False).mean()
-    out["ema59"] = out["Close"].ewm(span=59, adjust=False).mean()
+def build_m15_frame(frame):
+    if frame is None or frame.empty:
+        return pd.DataFrame(columns=FIELDS)
+    latest_close = frame.index[-1] + M5
+    groups = frame.resample("15min", label="left", closed="left")
+    m15 = groups.agg({
+        "Open": "first",
+        "High": "max",
+        "Low": "min",
+        "Close": "last",
+    })
+    complete = groups["Close"].count().eq(3)
+    m15 = m15.loc[complete & (m15.index + M15 <= latest_close)].dropna()
+    return m15
 
-    prev_close = out["Close"].shift(1)
-    tr = pd.concat([
-        out["High"] - out["Low"],
-        (out["High"] - prev_close).abs(),
-        (out["Low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    out["atr14"] = tr.ewm(span=14, adjust=False).mean()
-    out["ema19_slope_atr"] = (out["ema19"] - out["ema19"].shift(1)).abs() / out["atr14"].replace(0, float("nan"))
-    return out
+
+# ==================== CHIẾN LƯỢC EMA19/EMA59 CHO TỪNG KHUNG ====================
+
+def ema(series, length):
+    return series.ewm(span=length, adjust=False, min_periods=length).mean()
 
 
-# ==================== TÍN HIỆU & QUẢN LÝ LỆNH ====================
+def calc_atr_series(bars):
+    close, high, low = bars["Close"], bars["High"], bars["Low"]
+    previous_close = close.shift(1)
+    true_range = pd.concat(
+        [
+            high - low,
+            (high - previous_close).abs(),
+            (low - previous_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return true_range.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
 
-def evaluate_signal(df_ind, tf, cfg):
-    disp = cfg["display"]
-    if len(df_ind) < 62:
-        return None, f"[{tf}] Chưa đủ dữ liệu nến."
 
-    last = df_ind.iloc[-1]
-    prev = df_ind.iloc[-2]
-    prev2 = df_ind.iloc[-3]
+def evaluate_timeframe(bars, tf, cfg):
+    """Đánh giá tín hiệu theo EMA19 (nhịp hồi) + EMA59 (xu hướng) & nến xác nhận bật."""
+    is_m5 = tf == "M5"
+    duration = M5 if is_m5 else M15
+    min_bars = 65
+    fast_mode = flag("ENABLE_FAST_M5", "0") if is_m5 else flag("ENABLE_FAST_M15", "0")
+    zone_len = 5 if fast_mode else 6
+    max_sl_atr = cfg["max_sl_atr_m5"] if is_m5 else cfg["max_sl_atr_m15"]
+    max_sl_points = cfg["max_sl_pts_m5"] if is_m5 else cfg["max_sl_pts_m15"]
 
-    close_val = float(last["Close"])
-    ema19 = float(last["ema19"])
-    ema59 = float(last["ema59"])
-    atr = float(last["atr14"])
-    slope_atr = float(last["ema19_slope_atr"]) if pd.notna(last["ema19_slope_atr"]) else 0.0
+    if bars is None or len(bars) < min_bars:
+        count = 0 if bars is None else len(bars)
+        return None, f"[{tf}] Chưa đủ dữ liệu: {count}/{min_bars} nến {tf}."
 
-    if not (math.isfinite(close_val) and math.isfinite(ema19) and math.isfinite(ema59) and math.isfinite(atr) and atr > 0):
-        return None, f"[{tf}] Chỉ báo chưa hợp lệ."
+    def consecutive(index_slice, count, step):
+        return len(index_slice) == count and bool(
+            ((index_slice[1:] - index_slice[:-1]) == step).all()
+        )
 
-    max_sl_atr = cfg["max_sl_atr_m5"] if tf == "M5" else cfg["max_sl_atr_m15"]
-    max_sl_pts = cfg["max_sl_pts_m5"] if tf == "M5" else cfg["max_sl_pts_m15"]
+    close, high, low = bars["Close"], bars["High"], bars["Low"]
+    line9 = ema(close, 9)
+    line19 = ema(close, 19)
+    line59 = ema(close, 59)
+    atr_series = calc_atr_series(bars)
 
-    uptrend = ema19 > ema59 and slope_atr >= MIN_EMA_SLOPE_ATR
-    downtrend = ema19 < ema59 and slope_atr >= MIN_EMA_SLOPE_ATR
+    entry = float(close.iloc[-1])
+    opened = float(bars["Open"].iloc[-1])
+    atr = float(atr_series.iloc[-1])
+    ema19_now = float(line19.iloc[-1])
+    ema59_now = float(line59.iloc[-1])
+    ema19_prev = float(line19.iloc[-2])
+    ema59_prev = float(line59.iloc[-2])
 
-    if not uptrend and not downtrend:
+    if (
+        not all(
+            math.isfinite(x)
+            for x in (entry, opened, atr, ema19_now, ema59_now, ema19_prev, ema59_prev)
+        )
+        or atr <= 0
+    ):
+        return None, f"[{tf}] Chỉ báo EMA19/EMA59 hoặc ATR chưa hợp lệ."
+
+    if ema19_now > ema59_now and entry > ema19_now:
+        sign, side = 1, "BUY"
+    elif ema19_now < ema59_now and entry < ema19_now:
+        sign, side = -1, "SELL"
+    else:
         return None, f"[{tf}] Chưa đồng thuận cấu trúc giá và EMA19/EMA59."
 
-    if uptrend:
-        pullback_touch = float(prev["Low"]) <= float(prev["ema19"]) * 1.0005 or float(last["Low"]) <= ema19 * 1.0005
-        rebound_close = close_val > ema19 and close_val > float(last["Open"])
-        breakout_ok = BREAKOUT and close_val > float(prev["High"]) and close_val > ema19
+    min_slope = MIN_EMA_SLOPE_ATR * atr
+    slope19 = sign * (ema19_now - ema19_prev)
+    slope59 = sign * (ema59_now - ema59_prev)
+    if slope19 < min_slope or slope59 < min_slope * 0.5:
+        return (
+            None,
+            f"[{tf}] Độ dốc EMA19/EMA59 ({slope19 / atr:.3f} / {slope59 / atr:.3f} ATR) chưa đạt lực xu hướng.",
+        )
 
-        if not (rebound_close and (pullback_touch or breakout_ok)):
-            if not pullback_touch:
-                return None, f"[{tf}] Xu hướng TĂNG đạt, chờ hồi EMA19 xác nhận bật hoặc phá vùng."
-            return None, f"[{tf}] Nến đóng chưa xác nhận hướng TĂNG."
+    gap = sign * (entry - ema19_now)
+    max_gap = 2.4 if fast_mode else 1.85
+    if gap > max_gap * atr:
+        return None, f"[{tf}] Giá đã xa EMA19 ({gap / atr:.2f} ATR), không đuổi giá."
 
-        swing_low = min(float(prev["Low"]), float(last["Low"]), float(prev2["Low"]))
-        sl_dist = max(close_val - swing_low, atr * 0.5)
-        if sl_dist > atr * max_sl_atr or sl_dist > max_sl_pts:
-            return None, f"[{tf}] Bỏ qua tín hiệu MUA do SL vượt giới hạn."
+    candle_confirmed = sign * (entry - opened) > 0
+    if not candle_confirmed:
+        return None, f"[{tf}] Nến đóng chưa xác nhận hướng {'TĂNG' if sign == 1 else 'GIẢM'}."
 
-        entry = close_val
-        sl = entry - sl_dist
-        tp1 = entry + sl_dist * 1.0
-        tp2 = entry + sl_dist * 2.0
-        return {
-            "side": "BUY",
-            "entry": entry,
-            "sl": sl,
-            "tp1": tp1,
-            "tp2": tp2,
-            "bar_time": str(df_ind.index[-1]),
-        }, f"[{tf}] Tín hiệu MUA {disp} ({fmt_price(entry, cfg['key'])})"
+    touch_pad = (0.45 if fast_mode else 0.35) * atr_series
+    touched_ema19 = (low <= line19 + touch_pad) & (high >= line19 - touch_pad)
+    touched_ema9 = (low <= line9 + touch_pad) & (high >= line9 - touch_pad)
+    touched = touched_ema19 | touched_ema9
+    prior_extreme = float(high.iloc[-2] if sign == 1 else low.iloc[-2])
 
-    pullback_touch = float(prev["High"]) >= float(prev["ema19"]) * 0.9995 or float(last["High"]) >= ema19 * 0.9995
-    rebound_close = close_val < ema19 and close_val < float(last["Open"])
-    breakout_ok = BREAKOUT and close_val < float(prev["Low"]) and close_val < ema19
+    has_4 = consecutive(bars.index[-4:], 4, duration)
+    pullback = has_4 and bool(touched.iloc[-4:-1].any()) and sign * (entry - prior_extreme) > 0
+    if fast_mode and has_4:
+        pullback = pullback or (
+            bool(touched.iloc[-4:].any())
+            and sign * (entry - float(close.iloc[-2])) > 0
+        )
 
-    if not (rebound_close and (pullback_touch or breakout_ok)):
-        if not pullback_touch:
-            return None, f"[{tf}] Xu hướng GIẢM đạt, chờ hồi EMA19 xác nhận giảm hoặc phá vùng."
-        return None, f"[{tf}] Nến đóng chưa xác nhận hướng GIẢM."
+    breakout = False
+    if BREAKOUT and consecutive(bars.index[-zone_len - 1:], zone_len + 1, duration):
+        zone = (
+            float(high.iloc[-zone_len - 1:-1].max())
+            if sign == 1
+            else float(low.iloc[-zone_len - 1:-1].min())
+        )
+        breakout = sign * (entry - zone) > 0
 
-    swing_high = max(float(prev["High"]), float(last["High"]), float(prev2["High"]))
-    sl_dist = max(swing_high - close_val, atr * 0.5)
-    if sl_dist > atr * max_sl_atr or sl_dist > max_sl_pts:
-        return None, f"[{tf}] Bỏ qua tín hiệu BÁN do SL vượt giới hạn."
+    if not pullback and not breakout:
+        return None, f"[{tf}] Xu hướng {'TĂNG' if sign == 1 else 'GIẢM'} đạt, chờ hồi EMA19 xác nhận bật hoặc phá vùng."
 
-    entry = close_val
-    sl = entry + sl_dist
-    tp1 = entry - sl_dist * 1.0
-    tp2 = entry - sl_dist * 2.0
+    lookback = 3 if is_m5 else 2
+    structure = float(low.iloc[-lookback:].min() if sign == 1 else high.iloc[-lookback:].max())
+    stop = structure - sign * 0.12 * atr
+    raw_risk = max(0.80 * atr, sign * (entry - stop))
+    if not math.isfinite(raw_risk) or raw_risk <= 0:
+        return None, f"[{tf}] Khoảng cách SL không hợp lệ, bỏ qua."
+
+    risk = min(raw_risk, max_sl_atr * atr, max_sl_points)
+    setup = "HỒI EMA19/EMA59 XÁC NHẬN" if pullback else f"PHÁ VÙNG {zone_len} NẾN"
+
     return {
-        "side": "SELL",
+        "asset_key": cfg["key"],
+        "display_symbol": cfg["display"],
+        "symbol": cfg["symbol"],
+        "offset": cfg["offset"],
+        "pip_size": cfg["pip_size"],
+        "timeframe": tf,
+        "side": side,
         "entry": entry,
-        "sl": sl,
-        "tp1": tp1,
-        "tp2": tp2,
-        "bar_time": str(df_ind.index[-1]),
-    }, f"[{tf}] Tín hiệu BÁN {disp} ({fmt_price(entry, cfg['key'])})"
+        "sl": entry - sign * risk,
+        "tp1": entry + sign * risk,
+        "tp2": entry + sign * 2 * risk,
+        "tp3": entry + sign * 3 * risk,
+        "setup": setup,
+        "bar_time": bars.index[-1],
+    }, ""
 
 
-def open_new_trade(conn, cfg, tf, sig):
-    today_str = now_vn().date().isoformat()
-    row_no = conn.execute(
-        "SELECT COALESCE(MAX(order_no), 0) + 1 AS n FROM trades WHERE trade_date=?",
-        (today_str,),
-    ).fetchone()
-    order_no = int(row_no["n"])
+# ==================== MỞ VÀ THEO DÕI LỆNH ====================
 
-    row_tf = conn.execute(
-        "SELECT COALESCE(MAX(tf_order_no), 0) + 1 AS n FROM trades WHERE asset_key=? AND timeframe=?",
-        (cfg["key"], tf),
-    ).fetchone()
-    tf_order_no = int(row_tf["n"])
+def open_trade(conn, signal):
+    ak = signal["asset_key"]
+    tf = signal["timeframe"]
+    disp = signal["display_symbol"]
+    bar_time = signal["bar_time"]
+    key = f"last_signal_bar:{ak}:{signal['symbol']}:{tf}"
+    previous = meta(conn, key)
+    if previous and bar_time <= pd.Timestamp(previous):
+        return f"[{tf}] Nến này đã báo tín hiệu; không gửi trùng."
 
-    opened_str = now_vn().strftime("%H:%M:%S %d/%m/%Y")
+    opened = now_vn()
+    day = opened.date().isoformat()
+    number = conn.execute(
+        "SELECT COALESCE(MAX(order_no),0)+1 FROM trades WHERE trade_date=?", (day,)
+    ).fetchone()[0]
+    tf_no = conn.execute(
+        "SELECT COALESCE(MAX(tf_order_no),0)+1 FROM trades WHERE asset_key=? AND timeframe=?",
+        (ak, tf),
+    ).fetchone()[0]
+    ts = bar_time.isoformat()
+    side = signal["side"]
+    entry, sl, tp1, tp2, tp3 = (
+        signal[k] for k in ("entry", "sl", "tp1", "tp2", "tp3")
+    )
     conn.execute("""
         INSERT INTO trades (
-            trade_date, order_no, tf_order_no, asset_key, display_symbol, pip_size,
-            timeframe, symbol, price_offset, side, status,
-            entry, initial_sl, sl, tp1, tp2,
-            bar_time, last_checked_bar, opened_at
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,'OPEN',?,?,?,?,?,?,?,?)
+            trade_date,order_no,tf_order_no,asset_key,display_symbol,pip_size,timeframe,
+            symbol,price_offset,side,entry,initial_sl,sl,tp1,tp2,tp3,
+            bar_time,last_checked_bar,opened_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """, (
-        today_str, order_no, tf_order_no, cfg["key"], cfg["display"], cfg["pip_size"],
-        tf, cfg["symbol"], cfg["offset"], sig["side"],
-        sig["entry"], sig["sl"], sig["sl"], sig["tp1"], sig["tp2"],
-        sig["bar_time"], sig["bar_time"], opened_str,
+        day, number, tf_no, ak, disp, signal["pip_size"], tf,
+        signal["symbol"], signal["offset"], side, entry, sl, sl, tp1, tp2, tp3,
+        ts, ts, opened.isoformat(),
     ))
+    trade_id = f"{tf_no:03d}"
+    save_meta(conn, key, ts)
 
-    trade_id_str = f"{tf_order_no:03d}"
-    ak = cfg["key"]
-    msg = (
-        f"© {BOT_LABEL} BOT\n"
-        f"🚀 MỞ LỆNH {vn_side(sig['side'])} [{tf}]\n"
-        f"Cặp: {cfg['display']} | {tf_tag(tf)} ID: {trade_id_str}\n"
-        f"Entry: {fmt_price(sig['entry'], ak)}\n"
-        f"SL: {fmt_price(sig['sl'], ak)}\n"
-        f"TP1: {fmt_price(sig['tp1'], ak)} | TP2: {fmt_price(sig['tp2'], ak)}\n"
-        f"Giờ VN: {opened_str}"
-    )
-    enqueue_trade_msg(conn, ak, tf, msg)
+    enqueue_trade_msg(conn, ak, tf, (
+        f"🔥 LỆNH {vn_side(side)} [{tf}] (© {BOT_LABEL})\n"
+        f"Cặp: {disp} | {tf_tag(tf)} ID: {trade_id}\n"
+        f"Entry: {fmt_price(entry, ak)}\n"
+        f"SL: {fmt_price(sl, ak)}\n"
+        f"TP1: {fmt_price(tp1, ak)}\n"
+        f"TP2: {fmt_price(tp2, ak)}"
+    ))
+    return f"[{tf}] Mở lệnh {vn_side(side)} {tf_tag(tf)} ID {trade_id}: {signal['setup']}."
 
 
-def manage_open_trade(conn, trade, df_done):
-    if df_done is None or df_done.empty:
-        return
-
-    latest_bar = str(df_done.index[-1])
-    if latest_bar == trade["last_checked_bar"]:
-        return
-
-    bar = df_done.iloc[-1]
-    high = float(bar["High"])
-    low = float(bar["Low"])
-
+def monitor_trade(conn, trade, bars, cfg):
     ak = trade["asset_key"]
     tf = trade["timeframe"]
-    ps = float(trade["pip_size"] or 0.01)
+    disp = trade["display_symbol"] or cfg["display"]
+    pip_size = float(trade["pip_size"] or cfg["pip_size"])
+    trade_id = format_tf_id(trade)
+
+    if trade["symbol"] != cfg["symbol"] or float(trade["price_offset"]) != float(cfg["offset"]):
+        return f"[{tf}] Bỏ qua lệnh {tf_tag(tf)} ID {trade_id} (khác cấu hình hiện tại)."
+
+    if bars is None or bars.empty:
+        return f"[{tf}] Đang theo dõi lệnh {tf_tag(tf)} ID {trade_id} (chưa có nến {tf} mới)."
+
+    last_checked = pd.Timestamp(trade["last_checked_bar"])
+    new_bars = bars.loc[bars.index > last_checked]
+    if new_bars.empty:
+        return f"[{tf}] Đang theo dõi lệnh {tf_tag(tf)} ID {trade_id} (chờ nến {tf} đóng mới)."
+
+    side = trade["side"]
+    side_vn = vn_side(side)
+    sign = 1 if side == "BUY" else -1
     entry = float(trade["entry"])
     sl = float(trade["sl"])
     tp1 = float(trade["tp1"])
     tp2 = float(trade["tp2"])
-    tp1_hit = int(trade["tp1_hit"] or 0)
-    tp2_hit = int(trade["tp2_hit"] or 0)
-    be_moved = int(trade["be_moved"] or 0)
-    side = trade["side"]
-    tid_str = format_tf_id(trade)
-    disp = trade["display_symbol"]
-    closed_at_str = now_vn().strftime("%H:%M:%S %d/%m/%Y")
+    tp1_hit = int(trade["tp1_hit"])
+    tp2_hit = int(trade["tp2_hit"])
+    be_moved = int(trade["be_moved"])
 
-    def close_trade(exit_px, reason, pts):
+    tp1_delta = sign * (tp1 - entry)
+    status_notes = []
+
+    def finalize_trade(exit_price, reason_label, bar_ts, tp2_flag=0):
+        rem_delta = sign * (exit_price - entry)
+        total_eq_delta = (0.5 * rem_delta) if tp1_hit else rem_delta
+        if tp1_hit:
+            total_eq_delta += 0.5 * tp1_delta
+
+        outcome = "TP2" if tp2_flag else ("BE" if abs(total_eq_delta) <= 1e-9 else ("TP1+SL" if total_eq_delta > 0 else "SL"))
+        closed_at = now_vn().isoformat()
         conn.execute("""
             UPDATE trades
-            SET status='CLOSED', closed_at=?, exit_price=?, outcome=?, points=?, last_checked_bar=?
+            SET status='CLOSED',
+                sl=?,
+                tp1_hit=?,
+                tp2_hit=?,
+                tp3_hit=0,
+                be_moved=?,
+                last_checked_bar=?,
+                closed_at=?,
+                exit_price=?,
+                outcome=?,
+                points=?
             WHERE id=?
-        """, (closed_at_str, exit_px, reason, pts, latest_bar, trade["id"]))
+        """, (
+            sl, tp1_hit, tp2_flag,
+            be_moved, bar_ts.isoformat(), closed_at,
+            exit_price, outcome, total_eq_delta, trade["id"]
+        ))
 
-        msg = (
+        badge = "🟢 LÃI" if total_eq_delta > 1e-9 else ("⚪ HÒA" if abs(total_eq_delta) <= 1e-9 else "🔴 LỖ")
+        if tp1_hit:
+            tp1_line = f"TP1 (chốt 50%): {fmt_pips(0.5 * tp1_delta, pip_size)} Pips"
+            rem_line = f"Phần còn lại (50%): {fmt_pips(0.5 * rem_delta, pip_size)} Pips"
+        else:
+            tp1_line = "TP1: Chưa chốt (0.0 Pips)"
+            rem_line = f"Toàn lệnh (100%): {fmt_pips(rem_delta, pip_size)} Pips"
+
+        enqueue_trade_msg(conn, ak, tf, (
             f"© {BOT_LABEL} BOT\n"
-            f"🔒 ĐÓNG HOÀN TOÀN LỆNH {vn_side(side)} [{tf}]\n"
-            f"Cặp: {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-            f"Lý do: {reason}\n"
-            f"Giá đóng: {fmt_price(exit_px, ak)}\n"
-            f"TỔNG LÃI/LỖ ID {tid_str}: {fmt_pips(pts, ps)} Pips"
-        )
-        enqueue_trade_msg(conn, ak, tf, msg)
+            f"🔒 ĐÓNG HOÀN TOÀN LỆNH {side_vn} [{tf}]\n"
+            f"Cặp: {disp} | {tf_tag(tf)} ID: {trade_id}\n"
+            f"Lý do: 🛑 {reason_label}\n"
+            f"{tp1_line}\n"
+            f"{rem_line}\n"
+            f"TỔNG LÃI/LỖ ID {trade_id}: {badge} {fmt_pips(total_eq_delta, pip_size)} Pips"
+        ))
 
-    if side == "BUY":
-        if tp1_hit == 0 and high >= tp1:
+    latest_bar_ts = last_checked
+
+    for bar_ts, bar in new_bars.iterrows():
+        latest_bar_ts = bar_ts
+        high = float(bar["High"])
+        low = float(bar["Low"])
+
+        sl_hit = (low <= sl) if sign == 1 else (high >= sl)
+        if sl_hit:
+            reason_label = "Chạm SL / SL Khóa Lãi" if be_moved else "Chạm SL"
+            finalize_trade(sl, reason_label, bar_ts, tp2_flag=0)
+            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đóng hoàn toàn ({reason_label}) tại {fmt_price(sl, ak)}."
+
+        tp1_reached = (high >= tp1) if sign == 1 else (low <= tp1)
+        if tp1_reached and not tp1_hit:
             tp1_hit = 1
-            tp1_pts = (tp1 - entry) * 0.5
-            conn.execute("UPDATE trades SET tp1_hit=1 WHERE id=?", (trade["id"],))
-            enqueue_trade_msg(
-                conn, ak, tf,
+            enqueue_trade_msg(conn, ak, tf, (
                 f"🎯 CHỐT LÃI TP1 [{tf}]\n"
-                f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
+                f"Lệnh: {side_vn} {disp} | {tf_tag(tf)} ID: {trade_id}\n"
                 f"Giá TP1: {fmt_price(tp1, ak)}\n"
-                f"Chốt 50%: {fmt_pips(tp1 - entry, ps)} Pips\n"
-                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_pts, ps)} Pips\n"
+                f"Chốt 50%: {fmt_pips(tp1_delta, pip_size)} Pips\n"
+                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(0.5 * tp1_delta, pip_size)} Pips\n"
                 f"Phần còn lại 50% tiếp tục theo SL/TP2."
-            )
-            if be_moved == 0:
+            ))
+            status_notes.append(f"Chốt 50% TP1 ({fmt_price(tp1, ak)}).")
+
+            if not be_moved:
                 sl = entry
                 be_moved = 1
-                conn.execute("UPDATE trades SET sl=?, be_moved=1 WHERE id=?", (sl, trade["id"]))
-                enqueue_trade_msg(
-                    conn, ak, tf,
+                enqueue_trade_msg(conn, ak, tf, (
                     f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
-                    f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-                    f"SL mới: {fmt_price(sl, ak)}"
-                )
+                    f"Lệnh: {side_vn} {disp} | {tf_tag(tf)} ID: {trade_id}\n"
+                    f"Anh em đã an toàn, gồng lãi thoải mái nhé!"
+                ))
+                status_notes.append(f"Dời SL hòa vốn {fmt_price(sl, ak)}.")
 
-        if tp1_hit == 1 and tp2_hit == 0 and high >= tp2:
-            rem_pts = (tp2 - entry) * 0.5
-            prior_pts = (tp1 - entry) * 0.5
-            close_trade(tp2, "Đạt mục tiêu TP2", prior_pts + rem_pts)
-            return
+        tp2_reached = (high >= tp2) if sign == 1 else (low <= tp2)
+        if tp2_reached:
+            finalize_trade(tp2, "Đạt mục tiêu TP2", bar_ts, tp2_flag=1)
+            return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id} đạt TP2 tại {fmt_price(tp2, ak)} và đóng hoàn toàn."
 
-        if low <= sl:
-            if tp1_hit == 1:
-                prior_pts = (tp1 - entry) * 0.5
-                rem_pts = (sl - entry) * 0.5
-                close_trade(sl, "Chạm SL sau TP1", prior_pts + rem_pts)
-            else:
-                close_trade(sl, "Chạm SL", sl - entry)
-            return
-    else:
-        if tp1_hit == 0 and low <= tp1:
-            tp1_hit = 1
-            tp1_pts = (entry - tp1) * 0.5
-            conn.execute("UPDATE trades SET tp1_hit=1 WHERE id=?", (trade["id"],))
-            enqueue_trade_msg(
-                conn, ak, tf,
-                f"🎯 CHỐT LÃI TP1 [{tf}]\n"
-                f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-                f"Giá TP1: {fmt_price(tp1, ak)}\n"
-                f"Chốt 50%: {fmt_pips(entry - tp1, ps)} Pips\n"
-                f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_pts, ps)} Pips\n"
-                f"Phần còn lại 50% tiếp tục theo SL/TP2."
-            )
-            if be_moved == 0:
-                sl = entry
-                be_moved = 1
-                conn.execute("UPDATE trades SET sl=?, be_moved=1 WHERE id=?", (sl, trade["id"]))
-                enqueue_trade_msg(
-                    conn, ak, tf,
-                    f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
-                    f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-                    f"SL mới: {fmt_price(sl, ak)}"
-                )
+    conn.execute("""
+        UPDATE trades
+        SET sl=?, tp1_hit=?, tp2_hit=?, be_moved=?, last_checked_bar=?
+        WHERE id=?
+    """, (sl, tp1_hit, tp2_hit, be_moved, latest_bar_ts.isoformat(), trade["id"]))
 
-        if tp1_hit == 1 and tp2_hit == 0 and low <= tp2:
-            rem_pts = (entry - tp2) * 0.5
-            prior_pts = (entry - tp1) * 0.5
-            close_trade(tp2, "Đạt mục tiêu TP2", prior_pts + rem_pts)
-            return
+    if status_notes:
+        return f"[{tf}] Lệnh {tf_tag(tf)} ID {trade_id}: " + " ".join(status_notes)
+    return f"[{tf}] Đang mở lệnh {side_vn} {tf_tag(tf)} ID {trade_id} (Entry {fmt_price(entry, ak)}, SL {fmt_price(sl, ak)})."
 
-        if high >= sl:
-            if tp1_hit == 1:
-                prior_pts = (entry - tp1) * 0.5
-                rem_pts = (entry - sl) * 0.5
-                close_trade(sl, "Chạm SL sau TP1", prior_pts + rem_pts)
-            else:
-                close_trade(sl, "Chạm SL", entry - sl)
-            return
 
-    conn.execute("UPDATE trades SET last_checked_bar=? WHERE id=?", (latest_bar, trade["id"]))
-
+# ==================== TỔNG KẾT NGÀY & VÒNG LẶP CHÍNH ====================
 
 def maybe_send_daily_summary(conn):
-    vn_dt = now_vn()
-    if (vn_dt.hour, vn_dt.minute) < (SUMMARY_HOUR, SUMMARY_MIN):
+    if not telegram_ready():
         return
-    key = f"daily_summary_sent:{vn_dt.date().isoformat()}"
-    if meta(conn, key):
+
+    now = now_vn()
+    scheduled = now.replace(hour=SUMMARY_HOUR, minute=SUMMARY_MIN, second=0, microsecond=0)
+    if now < scheduled:
         return
-    enqueue_sys(conn, build_quick_stats(conn))
-    save_meta(conn, key, "1")
 
+    day_str = now.date().isoformat()
+    summary_key = f"daily_summary_sent:{day_str}"
+    if meta(conn, summary_key):
+        return
 
-def run_cycle():
-    init_db()
-    queue_deploy_notice()
+    rows = conn.execute(
+        "SELECT * FROM trades WHERE trade_date=? ORDER BY order_no ASC",
+        (day_str,),
+    ).fetchall()
 
-    scan_parts = []
+    lines = [
+        f"© {BOT_LABEL} BOT",
+        f"📊 TỔNG KẾT NGÀY {now:%d/%m/%Y}",
+    ]
     for cfg in asset_configs():
         ak = cfg["key"]
         disp = cfg["display"]
-        sym = cfg["symbol"]
-        off = cfg["offset"]
+        ps = cfg["pip_size"]
+        sub_all = [r for r in rows if r["asset_key"] == ak]
+        tot_pts = sum(float(r["points"] or 0.0) for r in sub_all if r["status"] == "CLOSED")
+        lines.append(f"— {disp} —")
+        for tf_label in ("M5", "M15"):
+            sub = [r for r in sub_all if r["timeframe"] == tf_label]
+            closed_sub = [r for r in sub if r["status"] == "CLOSED"]
+            open_sub = [r for r in sub if r["status"] == "OPEN"]
+            w = sum(1 for r in closed_sub if (r["points"] or 0.0) > 1e-9)
+            l = sum(1 for r in closed_sub if (r["points"] or 0.0) < -1e-9)
+            b = len(closed_sub) - w - l
+            pts = sum(float(r["points"] or 0.0) for r in closed_sub)
+            lines.append(
+                f"• {tf_label}: {len(sub)} lệnh (đóng {len(closed_sub)}, mở {len(open_sub)}) "
+                f"| W/BE/L: {w}/{b}/{l} | {fmt_pips(pts, ps)} Pips"
+            )
+        lines.append(f"Tổng {disp}: {fmt_pips(tot_pts, ps)} Pips")
 
-        asset_lines = []
-        last_px_str = ""
+    enqueue_sys(conn, "\n".join(lines))
+    save_meta(conn, summary_key, now.isoformat())
 
-        for tf, interval, range_str, tf_delta in (
-            ("M5", "5m", "5d", M5),
-            ("M15", "15m", "10d", M15),
-        ):
-            try:
-                raw_df = fetch_candles(sym, interval, range_str, off)
-                done_df = closed_bars(raw_df, tf_delta)
-                ind_df = attach_indicators(done_df)
-                if not ind_df.empty:
-                    last_px_str = fmt_price(float(ind_df.iloc[-1]["Close"]), ak)
-            except Exception as exc:
-                log.warning("Lỗi tải dữ liệu %s [%s]: %s", disp, tf, exc)
-                asset_lines.append(f"[{tf}] Lỗi tải dữ liệu ({type(exc).__name__}).")
-                continue
 
-            with db(write=True) as conn:
-                open_tr = active_trade(conn, ak, tf)
-                if open_tr is not None:
-                    manage_open_trade(conn, open_tr, ind_df)
-                    open_tr = active_trade(conn, ak, tf)
+def run_cycle():
+    scan_sections = []
 
-                if open_tr is not None:
-                    asset_lines.append(
-                        f"[{tf}] Đang mở {vn_side(open_tr['side'])} ID {format_tf_id(open_tr)} "
-                        f"@ {fmt_price(float(open_tr['entry']), ak)}"
-                    )
-                else:
-                    sig, status_note = evaluate_signal(ind_df, tf, cfg)
-                    if sig is not None:
-                        bar_ts = pd.to_datetime(sig["bar_time"], utc=True)
-                        age_mins = (datetime.now(UTC) - bar_ts.to_pydatetime()).total_seconds() / 60.0
-                        if age_mins <= MAX_AGE:
-                            open_new_trade(conn, cfg, tf, sig)
-                            asset_lines.append(status_note)
-                        else:
-                            asset_lines.append(f"[{tf}] Tín hiệu cũ ({age_mins:.1f}p), bỏ qua.")
-                    else:
-                        asset_lines.append(status_note)
+    for cfg in asset_configs():
+        ak = cfg["key"]
+        disp = cfg["display"]
+        m5_frame = fetch_bars(cfg["symbol"], cfg["offset"])
+        m15_frame = build_m15_frame(m5_frame)
 
-        header_px = f" ({last_px_str})" if last_px_str else ""
-        scan_parts.append(f"[{disp}{header_px}] " + " | ".join(asset_lines))
+        sig_m5, reason_m5 = evaluate_timeframe(m5_frame, "M5", cfg)
+        sig_m15, reason_m15 = evaluate_timeframe(m15_frame, "M15", cfg)
+
+        with db(write=True) as conn:
+            open_m5 = active_trade(conn, ak, "M5")
+            if open_m5 is not None:
+                detail_m5 = monitor_trade(conn, open_m5, m5_frame, cfg)
+            elif sig_m5 is not None:
+                detail_m5 = open_trade(conn, sig_m5)
+            else:
+                detail_m5 = reason_m5
+
+            open_m15 = active_trade(conn, ak, "M15")
+            if open_m15 is not None:
+                detail_m15 = monitor_trade(conn, open_m15, m15_frame, cfg)
+            elif sig_m15 is not None:
+                detail_m15 = open_trade(conn, sig_m15)
+            else:
+                detail_m15 = reason_m15
+
+        px_txt = f" ({fmt_price(float(m5_frame['Close'].iloc[-1]), ak)})" if m5_frame is not None and not m5_frame.empty else ""
+        scan_sections.append(f"[{disp}{px_txt}] {detail_m5} | {detail_m15}")
 
     with db(write=True) as conn:
+        maybe_send_daily_summary(conn)
         n_m5 = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
         n_m15 = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
         n_btc = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
+        scan_ts = int(time.time())
         scan_text = (
             f"📡 QUÉT ĐA CẶP (© {BOT_LABEL})\n"
             f"Giờ VN: {now_vn():%H:%M:%S %d/%m/%Y} | Tin: M5[{n_m5}] M15[{n_m15}] BTC[{n_btc}]\n"
-            + "\n".join(scan_parts)
+            + "\n".join(scan_sections)
         )
         save_meta(conn, "latest_scan_text", scan_text)
-        save_meta(conn, "latest_scan_at", str(int(time.time())))
-        maybe_send_daily_summary(conn)
+        save_meta(conn, "latest_scan_at", str(scan_ts))
 
-    if COMMANDS and telegram_ready():
-        poll_commands()
     flush_outbox()
 
 
-# ==================== VÒNG LẶP NỀN & FLASK ====================
-
-_worker_lock = threading.Lock()
 _worker_started = False
+_worker_lock = threading.Lock()
 
 
-def background_loop():
-    log.info("Khởi động luồng chạy nền (%s) nhịp %ss.", REVISION[:12], POLL)
+def _background_loop():
+    log.info("Khởi động luồng chạy nền (POLL=%ss).", POLL)
     while True:
-        started = time.monotonic()
-        sleep_for = POLL
+        started_at = time.monotonic()
         try:
             run_cycle()
-        except Exception as exc:
-            log.exception("Lỗi trong vòng quét nền: %s", exc)
-            sleep_for = min(POLL, 10)
-        elapsed = time.monotonic() - started
-        time.sleep(max(1.0, sleep_for - elapsed))
+            if COMMANDS and telegram_ready():
+                poll_commands()
+                flush_outbox()
+        except Exception:
+            log.exception("Lỗi trong vòng lặp run_cycle.")
+
+        elapsed = time.monotonic() - started_at
+        time.sleep(max(1.0, POLL - elapsed))
 
 
-def ensure_background_worker():
+def start_background_worker():
     global _worker_started
     if not BACKGROUND:
         return
@@ -1000,25 +1082,24 @@ def ensure_background_worker():
         if _worker_started:
             return
         init_db()
-        t = threading.Thread(target=background_loop, name="bot_background_loop", daemon=True)
-        t.start()
+        queue_deploy_notice()
+        flush_outbox()
+        thread = threading.Thread(target=_background_loop, name="bot-worker", daemon=True)
+        thread.start()
         _worker_started = True
 
 
-ensure_background_worker()
+start_background_worker()
 
 
-@app.route("/")
-@app.route("/status")
-@app.route("/health")
-def home():
-    ensure_background_worker()
-    init_db()
+@app.get("/")
+@app.get("/health")
+def health():
     with db() as conn:
-        open_list = all_open_trades(conn)
-        pending = conn.execute("SELECT COUNT(*) AS c FROM telegram_outbox").fetchone()["c"]
-        latest_scan = meta(conn, "latest_scan_text", "")
-        notify_map = {
+        open_rows = all_open_trades(conn)
+        latest_scan = meta(conn, "latest_scan_text", "Chưa có dữ liệu quét.")
+        outbox_count = conn.execute("SELECT COUNT(*) FROM telegram_outbox").fetchone()[0]
+        notify_state = {
             "M5": notify_tf_enabled(conn, "M5"),
             "M15": notify_tf_enabled(conn, "M15"),
             "BTC": notify_asset_enabled(conn, "BTC"),
@@ -1028,29 +1109,25 @@ def home():
         "ok": True,
         "bot": BOT_LABEL,
         "assets": [c["display"] for c in asset_configs()],
-        "has_open_trade": len(open_list) > 0,
+        "revision": REVISION[:12],
+        "notify": notify_state,
         "open_trades": [
             {
-                "id": t["id"],
-                "asset": t["display_symbol"],
-                "timeframe": t["timeframe"],
-                "side": t["side"],
-                "entry": t["entry"],
-                "sl": t["sl"],
-                "tp1": t["tp1"],
-                "tp2": t["tp2"],
+                "id": r["id"],
+                "asset": r["display_symbol"],
+                "tf_id": format_tf_id(r),
+                "timeframe": r["timeframe"],
+                "side": r["side"],
+                "entry": r["entry"],
             }
-            for t in open_list
+            for r in open_rows
         ],
-        "outbox_pending": int(pending),
-        "notify": notify_map,
+        "has_open_trade": len(open_rows) > 0,
+        "outbox_pending": outbox_count,
         "latest_scan": latest_scan,
-        "revision": REVISION[:12],
-        "time_vn": now_vn().strftime("%H:%M:%S %d/%m/%Y"),
     })
 
 
 if __name__ == "__main__":
-    ensure_background_worker()
     port = int(os.getenv("PORT", "10000"))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
