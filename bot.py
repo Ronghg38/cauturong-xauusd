@@ -53,8 +53,8 @@ def env_float(name, default, minimum, maximum):
     return value
 
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CAUTURONG"
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
 
