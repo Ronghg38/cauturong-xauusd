@@ -185,9 +185,9 @@ def db(write=False):
 
 
 def init_db():
+    with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL").fetchone()
     with db(write=True) as conn:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("""
         CREATE TABLE IF NOT EXISTS trades (
             id INTEGER PRIMARY KEY,
             trade_date TEXT NOT NULL,
