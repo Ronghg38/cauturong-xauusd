@@ -183,14 +183,26 @@ def asset_configs():
 
 # ==================== SQLITE ====================
 
+_init_db_lock = threading.Lock()
+_db_initialized = False
+
+
 @contextmanager
 def db(write=False):
     with closing(sqlite3.connect(DB_PATH, timeout=30)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA locking_mode=NORMAL")
         with conn:
             if write:
-                conn.execute("BEGIN IMMEDIATE")
+                for attempt in range(3):
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 2:
+                            raise
+                        time.sleep(0.2 * (attempt + 1))
             yield conn
 
 
@@ -287,6 +299,17 @@ def init_db():
             save_meta(conn, "notify_M15", "1" if DEFAULT_NOTIFY_M15 else "0")
         if meta(conn, "notify_BTC") == "":
             save_meta(conn, "notify_BTC", "1" if DEFAULT_NOTIFY_BTC else "0")
+
+
+def ensure_db_ready():
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _init_db_lock:
+        if _db_initialized:
+            return
+        init_db()
+        _db_initialized = True
 
 
 def meta(conn, key, default=""):
@@ -968,7 +991,7 @@ def maybe_send_daily_summary(conn):
 
 
 def run_cycle():
-    init_db()
+    ensure_db_ready()
     queue_deploy_notice()
 
     scan_parts = []
@@ -1098,7 +1121,7 @@ def ensure_background_worker():
     if not BACKGROUND:
         return
     with _worker_lock:
-        init_db()
+        ensure_db_ready()
         _start_thread("bot_background_loop", background_loop)
         _start_thread("bot_command_loop", command_loop)
         if SELF_PING_URL:
