@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 import pandas as pd
 import requests
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 
 
 # ==================== CẤU HÌNH ====================
@@ -55,8 +55,14 @@ def env_float(name, default, minimum, maximum):
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "9171863129:AAE7F87ZEhMs-oAOpK9FSHZ9fc7FDMt3vhU").strip()
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "5931570040").strip()
+ADMIN_SEND_TOKEN = os.getenv("ADMIN_SEND_TOKEN", "").strip()
 BOT_LABEL = os.getenv("BOT_LABEL", "").strip() or "CAUTURONG"
 DB_PATH = os.getenv("DB_PATH", "signal_bot_v3.db")
+
+if not TOKEN:
+    raise RuntimeError("Thiếu TELEGRAM_BOT_TOKEN trong Environment Variables.")
+if not CHAT_ID:
+    raise RuntimeError("Thiếu TELEGRAM_CHAT_ID trong Environment Variables.")
 
 GOLD_SYMBOL = os.getenv("GOLD_SYMBOL", "GC=F").strip()
 GOLD_DISPLAY = os.getenv("DISPLAY_SYMBOL", "XAUUSD").strip() or GOLD_SYMBOL
@@ -75,6 +81,9 @@ BREAKOUT = flag("ENABLE_BREAKOUT", "1")
 DEFAULT_NOTIFY_M5 = flag("NOTIFY_M5", "1")
 DEFAULT_NOTIFY_M15 = flag("NOTIFY_M15", "1")
 DEFAULT_NOTIFY_BTC = flag("NOTIFY_BTC", "1")
+
+SELF_PING_URL = os.getenv("SELF_PING_URL", "").strip()
+SELF_PING_SECONDS = env_int("SELF_PING_SECONDS", 240, 30, 900)
 
 MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.045", 0.0, 2.0)
 MAX_SL_ATR_M5 = env_float("MAX_SL_ATR_M5", "1.35", 0.4, 5.0)
@@ -490,7 +499,8 @@ def queue_deploy_notice():
 
 
 def poll_commands():
-    key = f"telegram_update_offset:{TOKEN.split(':', 1)[0]}"
+    bot_prefix = TOKEN.split(":", 1)[0] if ":" in TOKEN else TOKEN
+    key = f"telegram_update_offset:{bot_prefix}"
     with db() as conn:
         cursor = int(meta(conn, key, "0"))
 
@@ -1029,10 +1039,10 @@ def run_cycle():
     flush_outbox()
 
 
-# ==================== VÒNG LẶP NỀN & FLASK ====================
+# ==================== VÒNG LẶP NỀN, WATCHDOG & FLASK ====================
 
 _worker_lock = threading.Lock()
-_worker_started = False
+_threads: dict[str, threading.Thread] = {}
 
 
 def background_loop():
@@ -1063,17 +1073,36 @@ def command_loop():
         time.sleep(max(1, sleep_s))
 
 
+def keepalive_loop():
+    if not SELF_PING_URL:
+        return
+    log.info("Khởi động tự ping %s mỗi %ss.", SELF_PING_URL, SELF_PING_SECONDS)
+    while True:
+        time.sleep(SELF_PING_SECONDS)
+        try:
+            requests.get(SELF_PING_URL, timeout=(4, TIMEOUT), allow_redirects=False)
+        except Exception as exc:
+            log.debug("Self-ping bỏ qua lỗi tạm thời: %s", exc)
+
+
+def _start_thread(name, target):
+    cur = _threads.get(name)
+    if cur is not None and cur.is_alive():
+        return
+    t = threading.Thread(target=target, name=name, daemon=True)
+    t.start()
+    _threads[name] = t
+
+
 def ensure_background_worker():
-    global _worker_started
     if not BACKGROUND:
         return
     with _worker_lock:
-        if _worker_started:
-            return
         init_db()
-        threading.Thread(target=background_loop, name="bot_background_loop", daemon=True).start()
-        threading.Thread(target=command_loop, name="bot_command_loop", daemon=True).start()
-        _worker_started = True
+        _start_thread("bot_background_loop", background_loop)
+        _start_thread("bot_command_loop", command_loop)
+        if SELF_PING_URL:
+            _start_thread("bot_keepalive_loop", keepalive_loop)
 
 
 ensure_background_worker()
@@ -1118,6 +1147,30 @@ def home():
         "revision": REVISION[:12],
         "time_vn": now_vn().strftime("%H:%M:%S %d/%m/%Y"),
     })
+
+
+@app.post("/send")
+def send_manual():
+    ensure_background_worker()
+    if not ADMIN_SEND_TOKEN:
+        return jsonify({"ok": False, "error": "ADMIN_SEND_TOKEN chưa cấu hình."}), 503
+    auth = (request.headers.get("X-Admin-Token") or "").strip()
+    if auth != ADMIN_SEND_TOKEN:
+        return jsonify({"ok": False, "error": "Unauthorized"}), 401
+
+    body = request.get_json(silent=True) or {}
+    text = str(body.get("text") or "").strip()
+    if not text:
+        return jsonify({"ok": False, "error": "Thiếu text."}), 400
+
+    dedup_key = str(body.get("dedup_key") or "").strip() or None
+    if send_direct_message(text):
+        return jsonify({"ok": True, "mode": "direct"})
+
+    with db(write=True) as conn:
+        enqueue_sys(conn, text, dedup_key=dedup_key)
+    flush_outbox(limit=5)
+    return jsonify({"ok": True, "mode": "queued"})
 
 
 if __name__ == "__main__":
