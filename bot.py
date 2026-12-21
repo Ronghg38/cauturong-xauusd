@@ -397,6 +397,13 @@ def telegram(method, payload):
         return None, 0, type(exc).__name__
 
 
+def send_direct_message(text):
+    if not telegram_ready():
+        return False
+    data, _, _ = telegram("sendMessage", {"chat_id": CHAT_ID, "text": text})
+    return data is not None
+
+
 def flush_outbox(limit=20):
     if not telegram_ready():
         return
@@ -478,7 +485,7 @@ def poll_commands():
                 )
                 if result is not None and result.get("result") is True:
                     log.info("Đã gỡ webhook Telegram cũ.")
-                    return 5
+                    return 3
                 log.warning("Không gỡ được webhook: %s", delete_error)
             else:
                 log.warning("Không có webhook. Kiểm tra bot khác đang đọc lệnh Telegram.")
@@ -486,10 +493,12 @@ def poll_commands():
 
     updates = data.get("result") or []
     if not updates:
-        return 5
+        return 3
 
     max_update_id = None
     replied = False
+    direct_replies = []
+
     with db(write=True) as conn:
         for update in updates:
             try:
@@ -511,9 +520,19 @@ def poll_commands():
             if command in {"/check", "/status"}:
                 text = meta(conn, "latest_scan_text", "📡 Chưa có kết quả quét.")
                 stamp = int(meta(conn, "latest_scan_at", "0"))
+                open_list = all_open_trades(conn)
+                if open_list:
+                    open_summary = ", ".join(
+                        f"{t['display_symbol']} {t['timeframe']} {vn_side(t['side'])} #{format_tf_id(t)}"
+                        for t in open_list
+                    )
+                    text += f"\n📌 Lệnh đang mở: {open_summary}"
+                pending = conn.execute("SELECT COUNT(*) AS c FROM telegram_outbox").fetchone()["c"]
+                if pending:
+                    text += f"\n⏳ Hàng chờ gửi: {int(pending)}"
                 if stamp and time.time() - stamp > max(90, 2 * POLL):
                     text += "\n⚠️ Đây là kết quả cũ; bot chưa hoàn tất lần quét mới."
-                enqueue_sys(conn, text)
+                direct_replies.append(text)
                 replied = True
             elif command in {"/thongke", "/stats", "/stat"}:
                 enqueue_sys(conn, build_quick_stats(conn))
@@ -567,7 +586,11 @@ def poll_commands():
         if max_update_id is not None:
             save_meta(conn, key, str(max_update_id + 1))
 
-    return 1 if replied else 5
+        failed_replies = [msg for msg in direct_replies if not send_direct_message(msg)]
+        for msg in failed_replies:
+            enqueue_sys(conn, msg)
+
+    return 1 if replied else 3
 
 
 # ==================== DỮ LIỆU NẾN & CHỈ BÁO ====================
@@ -968,8 +991,6 @@ def run_cycle():
         save_meta(conn, "latest_scan_at", str(int(time.time())))
         maybe_send_daily_summary(conn)
 
-    if COMMANDS and telegram_ready():
-        poll_commands()
     flush_outbox()
 
 
@@ -993,6 +1014,20 @@ def background_loop():
         time.sleep(max(1.0, sleep_for - elapsed))
 
 
+def command_loop():
+    log.info("Khởi động luồng đọc lệnh Telegram riêng.")
+    while True:
+        sleep_s = 3
+        try:
+            if COMMANDS and telegram_ready():
+                sleep_s = poll_commands()
+            flush_outbox(limit=20)
+        except Exception as exc:
+            log.warning("Lỗi luồng lệnh Telegram: %s", exc)
+            sleep_s = 8
+        time.sleep(max(1, sleep_s))
+
+
 def ensure_background_worker():
     global _worker_started
     if not BACKGROUND:
@@ -1001,8 +1036,8 @@ def ensure_background_worker():
         if _worker_started:
             return
         init_db()
-        t = threading.Thread(target=background_loop, name="bot_background_loop", daemon=True)
-        t.start()
+        threading.Thread(target=background_loop, name="bot_background_loop", daemon=True).start()
+        threading.Thread(target=command_loop, name="bot_command_loop", daemon=True).start()
         _worker_started = True
 
 
