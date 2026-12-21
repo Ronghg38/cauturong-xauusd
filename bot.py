@@ -228,10 +228,19 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS telegram_outbox (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            dedup_key TEXT,
             message TEXT NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             next_attempt_at INTEGER NOT NULL DEFAULT 0
         );
+        """)
+
+        outbox_cols = {row["name"] for row in conn.execute("PRAGMA table_info(telegram_outbox)").fetchall()}
+        if "dedup_key" not in outbox_cols:
+            conn.execute("ALTER TABLE telegram_outbox ADD COLUMN dedup_key TEXT")
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS telegram_outbox_dedup_uq
+            ON telegram_outbox(dedup_key) WHERE dedup_key IS NOT NULL
         """)
 
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(trades)").fetchall()}
@@ -298,13 +307,26 @@ def set_notify(conn, key_name, enabled):
     save_meta(conn, f"notify_{key_name}", "1" if enabled else "0")
 
 
-def enqueue_trade_msg(conn, asset_key, tf, text):
+def enqueue_outbox(conn, text, dedup_key=None):
+    if dedup_key:
+        conn.execute(
+            "INSERT OR IGNORE INTO telegram_outbox(dedup_key, message) VALUES (?, ?)",
+            (dedup_key, text),
+        )
+    else:
+        conn.execute(
+            "INSERT INTO telegram_outbox(message) VALUES (?)",
+            (text,),
+        )
+
+
+def enqueue_trade_msg(conn, asset_key, tf, text, dedup_key=None):
     if notify_asset_enabled(conn, asset_key) and notify_tf_enabled(conn, tf):
-        conn.execute("INSERT INTO telegram_outbox(message) VALUES (?)", (text,))
+        enqueue_outbox(conn, text, dedup_key=dedup_key)
 
 
-def enqueue_sys(conn, text):
-    conn.execute("INSERT INTO telegram_outbox(message) VALUES (?)", (text,))
+def enqueue_sys(conn, text, dedup_key=None):
+    enqueue_outbox(conn, text, dedup_key=dedup_key)
 
 
 def active_trade(conn, asset_key, tf):
@@ -370,6 +392,9 @@ def build_quick_stats(conn):
 
 # ==================== TELEGRAM ====================
 
+_outbox_lock = threading.Lock()
+
+
 def telegram(method, payload):
     try:
         response = requests.post(
@@ -408,31 +433,35 @@ def flush_outbox(limit=20):
     if not telegram_ready():
         return
 
-    for _ in range(limit):
-        with db() as conn:
-            row = conn.execute(
-                "SELECT * FROM telegram_outbox ORDER BY id LIMIT 1"
-            ).fetchone()
+    with _outbox_lock:
+        for _ in range(limit):
+            now_ts = int(time.time())
+            with db(write=True) as conn:
+                row = conn.execute(
+                    "SELECT * FROM telegram_outbox WHERE next_attempt_at <= ? ORDER BY id LIMIT 1",
+                    (now_ts,),
+                ).fetchone()
+                if row is None:
+                    return
+                conn.execute(
+                    "UPDATE telegram_outbox SET next_attempt_at=? WHERE id=?",
+                    (now_ts + 20, row["id"]),
+                )
 
-        if row is None or row["next_attempt_at"] > int(time.time()):
-            return
-
-        data, delay, error = telegram(
-            "sendMessage", {"chat_id": CHAT_ID, "text": row["message"]}
-        )
-        with db(write=True) as conn:
-            if data is not None:
-                conn.execute("DELETE FROM telegram_outbox WHERE id=?", (row["id"],))
-            else:
-                attempts = row["attempts"] + 1
-                backoff = min(900, 10 * 2 ** min(attempts - 1, 6))
-                conn.execute("""
-                    UPDATE telegram_outbox SET attempts=?,next_attempt_at=? WHERE id=?
-                """, (attempts, int(time.time()) + max(delay, backoff), row["id"]))
-
-        if data is None:
-            log.warning("Tin Telegram #%s chưa gửi được: %s", row["id"], error)
-            return
+            data, delay, error = telegram(
+                "sendMessage", {"chat_id": CHAT_ID, "text": row["message"]}
+            )
+            with db(write=True) as conn:
+                if data is not None:
+                    conn.execute("DELETE FROM telegram_outbox WHERE id=?", (row["id"],))
+                else:
+                    attempts = row["attempts"] + 1
+                    backoff = min(900, 10 * 2 ** min(attempts - 1, 6))
+                    conn.execute("""
+                        UPDATE telegram_outbox SET attempts=?,next_attempt_at=? WHERE id=?
+                    """, (attempts, int(time.time()) + max(delay, backoff), row["id"]))
+                    log.warning("Tin Telegram #%s chưa gửi được: %s", row["id"], error)
+                    return
 
 
 def queue_deploy_notice():
@@ -456,7 +485,7 @@ def queue_deploy_notice():
         )
         if COMMANDS and CHAT_ID.lstrip("-").isdigit():
             text += "\nLệnh: /check, /thongke, /m5 on|off, /m15 on|off, /btc on|off"
-        enqueue_sys(conn, text)
+        enqueue_sys(conn, text, dedup_key=key)
         save_meta(conn, key, "queued")
 
 
@@ -513,6 +542,7 @@ def poll_commands():
             if int(time.time()) - int(message.get("date") or 0) > 300:
                 continue
 
+            msg_id = message.get("message_id")
             words = (message.get("text") or "").strip().lower().split()
             command = words[0].split("@", 1)[0] if words else ""
             arg = words[1] if len(words) > 1 else ""
@@ -532,43 +562,43 @@ def poll_commands():
                     text += f"\n⏳ Hàng chờ gửi: {int(pending)}"
                 if stamp and time.time() - stamp > max(90, 2 * POLL):
                     text += "\n⚠️ Đây là kết quả cũ; bot chưa hoàn tất lần quét mới."
-                direct_replies.append(text)
+                direct_replies.append((text, f"cmd:{msg_id}"))
                 replied = True
             elif command in {"/thongke", "/stats", "/stat"}:
-                enqueue_sys(conn, build_quick_stats(conn))
+                enqueue_sys(conn, build_quick_stats(conn), dedup_key=f"cmd:{msg_id}")
                 replied = True
             elif command == "/m5":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "M5", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M5 ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M5 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "M5", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M5 ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M5 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 else:
                     cur = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo M5 đang [{cur}]. Dùng: /m5 on hoặc /m5 off")
+                    enqueue_sys(conn, f"Thông báo M5 đang [{cur}]. Dùng: /m5 on hoặc /m5 off", dedup_key=f"cmd:{msg_id}")
                 replied = True
             elif command == "/m15":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "M15", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M15 ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M15 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "M15", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M15 ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M15 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 else:
                     cur = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo M15 đang [{cur}]. Dùng: /m15 on hoặc /m15 off")
+                    enqueue_sys(conn, f"Thông báo M15 đang [{cur}]. Dùng: /m15 on hoặc /m15 off", dedup_key=f"cmd:{msg_id}")
                 replied = True
             elif command == "/btc":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "BTC", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo {BTC_DISPLAY} ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"✅ Đã BẬT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "BTC", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo {BTC_DISPLAY} ({BOT_LABEL}).")
+                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
                 else:
                     cur = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off")
+                    enqueue_sys(conn, f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off", dedup_key=f"cmd:{msg_id}")
                 replied = True
             elif command in {"/help", "/start"}:
                 enqueue_sys(
@@ -580,15 +610,16 @@ def poll_commands():
                     "/m5 on|off - Bật/tắt khung M5\n"
                     "/m15 on|off - Bật/tắt khung M15\n"
                     f"/btc on|off - Bật/tắt {BTC_DISPLAY}",
+                    dedup_key=f"cmd:{msg_id}",
                 )
                 replied = True
 
         if max_update_id is not None:
             save_meta(conn, key, str(max_update_id + 1))
 
-        failed_replies = [msg for msg in direct_replies if not send_direct_message(msg)]
-        for msg in failed_replies:
-            enqueue_sys(conn, msg)
+        for msg, dkey in direct_replies:
+            if not send_direct_message(msg):
+                enqueue_sys(conn, msg, dedup_key=dkey)
 
     return 1 if replied else 3
 
@@ -782,7 +813,7 @@ def open_new_trade(conn, cfg, tf, sig):
         f"TP1: {fmt_price(sig['tp1'], ak)} | TP2: {fmt_price(sig['tp2'], ak)}\n"
         f"Giờ VN: {opened_str}"
     )
-    enqueue_trade_msg(conn, ak, tf, msg)
+    enqueue_trade_msg(conn, ak, tf, msg, dedup_key=f"open:{ak}:{tf}:{sig['bar_time']}")
 
 
 def manage_open_trade(conn, trade, df_done):
@@ -827,7 +858,7 @@ def manage_open_trade(conn, trade, df_done):
             f"Giá đóng: {fmt_price(exit_px, ak)}\n"
             f"TỔNG LÃI/LỖ ID {tid_str}: {fmt_pips(pts, ps)} Pips"
         )
-        enqueue_trade_msg(conn, ak, tf, msg)
+        enqueue_trade_msg(conn, ak, tf, msg, dedup_key=f"close:{trade['id']}:{latest_bar}")
 
     if side == "BUY":
         if tp1_hit == 0 and high >= tp1:
@@ -841,7 +872,8 @@ def manage_open_trade(conn, trade, df_done):
                 f"Giá TP1: {fmt_price(tp1, ak)}\n"
                 f"Chốt 50%: {fmt_pips(tp1 - entry, ps)} Pips\n"
                 f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_pts, ps)} Pips\n"
-                f"Phần còn lại 50% tiếp tục theo SL/TP2."
+                f"Phần còn lại 50% tiếp tục theo SL/TP2.",
+                dedup_key=f"tp1:{trade['id']}:{latest_bar}",
             )
             if be_moved == 0:
                 sl = entry
@@ -851,7 +883,8 @@ def manage_open_trade(conn, trade, df_done):
                     conn, ak, tf,
                     f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
                     f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-                    f"SL mới: {fmt_price(sl, ak)}"
+                    f"SL mới: {fmt_price(sl, ak)}",
+                    dedup_key=f"be:{trade['id']}:{latest_bar}",
                 )
 
         if tp1_hit == 1 and tp2_hit == 0 and high >= tp2:
@@ -880,7 +913,8 @@ def manage_open_trade(conn, trade, df_done):
                 f"Giá TP1: {fmt_price(tp1, ak)}\n"
                 f"Chốt 50%: {fmt_pips(entry - tp1, ps)} Pips\n"
                 f"Lãi đã ghi nhận (quy đổi toàn lệnh): {fmt_pips(tp1_pts, ps)} Pips\n"
-                f"Phần còn lại 50% tiếp tục theo SL/TP2."
+                f"Phần còn lại 50% tiếp tục theo SL/TP2.",
+                dedup_key=f"tp1:{trade['id']}:{latest_bar}",
             )
             if be_moved == 0:
                 sl = entry
@@ -890,7 +924,8 @@ def manage_open_trade(conn, trade, df_done):
                     conn, ak, tf,
                     f"🛡️ DỜI SL HÒA VỐN [{tf}]\n"
                     f"Lệnh: {vn_side(side)} {disp} | {tf_tag(tf)} ID: {tid_str}\n"
-                    f"SL mới: {fmt_price(sl, ak)}"
+                    f"SL mới: {fmt_price(sl, ak)}",
+                    dedup_key=f"be:{trade['id']}:{latest_bar}",
                 )
 
         if tp1_hit == 1 and tp2_hit == 0 and low <= tp2:
@@ -918,7 +953,7 @@ def maybe_send_daily_summary(conn):
     key = f"daily_summary_sent:{vn_dt.date().isoformat()}"
     if meta(conn, key):
         return
-    enqueue_sys(conn, build_quick_stats(conn))
+    enqueue_sys(conn, build_quick_stats(conn), dedup_key=key)
     save_meta(conn, key, "1")
 
 
