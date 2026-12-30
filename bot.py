@@ -82,8 +82,13 @@ DEFAULT_NOTIFY_M5 = flag("NOTIFY_M5", "1")
 DEFAULT_NOTIFY_M15 = flag("NOTIFY_M15", "1")
 DEFAULT_NOTIFY_BTC = flag("NOTIFY_BTC", "1")
 
-SELF_PING_URL = os.getenv("SELF_PING_URL", "").strip()
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+SELF_PING_URL = (
+    os.getenv("SELF_PING_URL", "").strip()
+    or (f"{RENDER_EXTERNAL_URL}/health" if RENDER_EXTERNAL_URL else "")
+)
 SELF_PING_SECONDS = env_int("SELF_PING_SECONDS", 240, 30, 900)
+CMD_MAX_AGE_SECONDS = env_int("CMD_MAX_AGE_SECONDS", 900, 60, 86400)
 
 MIN_EMA_SLOPE_ATR = env_float("MIN_EMA_SLOPE_ATR", "0.045", 0.0, 2.0)
 MAX_SL_ATR_M5 = env_float("MAX_SL_ATR_M5", "1.35", 0.4, 5.0)
@@ -497,7 +502,7 @@ def flush_outbox(limit=20):
 
 
 def queue_deploy_notice():
-    if not telegram_ready():
+    if not telegram_ready() or not flag("SEND_DEPLOY_NOTICE", "0"):
         return
 
     key = f"telegram_deploy_notice:{REVISION}"
@@ -560,6 +565,7 @@ def poll_commands():
     max_update_id = None
     replied = False
     direct_replies = []
+    queued_replies = []
 
     with db(write=True) as conn:
         for update in updates:
@@ -570,9 +576,13 @@ def poll_commands():
                 pass
 
             message = update.get("message") or {}
-            if str((message.get("chat") or {}).get("id")) != CHAT_ID:
+            msg_chat_id = str((message.get("chat") or {}).get("id"))
+            if msg_chat_id != CHAT_ID:
+                log.debug("Bỏ qua lệnh từ chat_id khác: %s", msg_chat_id)
                 continue
-            if int(time.time()) - int(message.get("date") or 0) > 300:
+            msg_age = int(time.time()) - int(message.get("date") or 0)
+            if msg_age > CMD_MAX_AGE_SECONDS:
+                log.info("Bỏ qua lệnh cũ (%ss > %ss).", msg_age, CMD_MAX_AGE_SECONDS)
                 continue
 
             msg_id = message.get("message_id")
@@ -598,44 +608,43 @@ def poll_commands():
                 direct_replies.append((text, f"cmd:{msg_id}"))
                 replied = True
             elif command in {"/thongke", "/stats", "/stat"}:
-                enqueue_sys(conn, build_quick_stats(conn), dedup_key=f"cmd:{msg_id}")
+                queued_replies.append((build_quick_stats(conn), f"cmd:{msg_id}"))
                 replied = True
             elif command == "/m5":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "M5", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M5 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"✅ Đã BẬT thông báo khung M5 ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "M5", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M5 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"🔕 Đã TẮT thông báo khung M5 ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 else:
                     cur = "BẬT" if notify_tf_enabled(conn, "M5") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo M5 đang [{cur}]. Dùng: /m5 on hoặc /m5 off", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"Thông báo M5 đang [{cur}]. Dùng: /m5 on hoặc /m5 off", f"cmd:{msg_id}"))
                 replied = True
             elif command == "/m15":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "M15", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo khung M15 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"✅ Đã BẬT thông báo khung M15 ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "M15", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo khung M15 ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"🔕 Đã TẮT thông báo khung M15 ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 else:
                     cur = "BẬT" if notify_tf_enabled(conn, "M15") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo M15 đang [{cur}]. Dùng: /m15 on hoặc /m15 off", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"Thông báo M15 đang [{cur}]. Dùng: /m15 on hoặc /m15 off", f"cmd:{msg_id}"))
                 replied = True
             elif command == "/btc":
                 if arg in {"on", "1", "bat", "bật", "open"}:
                     set_notify(conn, "BTC", True)
-                    enqueue_sys(conn, f"✅ Đã BẬT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"✅ Đã BẬT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 elif arg in {"off", "0", "tat", "tắt", "close"}:
                     set_notify(conn, "BTC", False)
-                    enqueue_sys(conn, f"🔕 Đã TẮT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"🔕 Đã TẮT thông báo {BTC_DISPLAY} ({BOT_LABEL}).", f"cmd:{msg_id}"))
                 else:
                     cur = "BẬT" if notify_asset_enabled(conn, "BTC") else "TẮT"
-                    enqueue_sys(conn, f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off", dedup_key=f"cmd:{msg_id}")
+                    queued_replies.append((f"Thông báo {BTC_DISPLAY} đang [{cur}]. Dùng: /btc on hoặc /btc off", f"cmd:{msg_id}"))
                 replied = True
             elif command in {"/help", "/start"}:
-                enqueue_sys(
-                    conn,
+                queued_replies.append((
                     f"© {BOT_LABEL} BOT\n"
                     "Lệnh hỗ trợ:\n"
                     "/check - Trạng thái quét & lệnh mở\n"
@@ -643,15 +652,22 @@ def poll_commands():
                     "/m5 on|off - Bật/tắt khung M5\n"
                     "/m15 on|off - Bật/tắt khung M15\n"
                     f"/btc on|off - Bật/tắt {BTC_DISPLAY}",
-                    dedup_key=f"cmd:{msg_id}",
-                )
+                    f"cmd:{msg_id}",
+                ))
                 replied = True
 
         if max_update_id is not None:
             save_meta(conn, key, str(max_update_id + 1))
 
-        for msg, dkey in direct_replies:
-            if not send_direct_message(msg):
+    # Gửi trực tiếp ngoài DB lock để tránh giữ khóa khi mạng chậm
+    failed_direct = []
+    for msg, dkey in direct_replies:
+        if not send_direct_message(msg):
+            failed_direct.append((msg, dkey))
+
+    if failed_direct or queued_replies:
+        with db(write=True) as conn:
+            for msg, dkey in failed_direct + queued_replies:
                 enqueue_sys(conn, msg, dedup_key=dkey)
 
     return 1 if replied else 3
